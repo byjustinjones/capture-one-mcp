@@ -140,7 +140,7 @@ const results = await runJxa(
       // level_highlight_rgb) but it is the only source for properties that
       // accept a discrete set, e.g. "other than 0, 90, 180, or 270".
       const wHi = set(p.jxa, LIMIT);
-      if (!wHi.ok) rec.rejectionMessage = wHi.error.replace(/^Error:\s*/, "").slice(0, 140);
+      if (!wHi.ok) rec.rejectionMessage = wHi.error.replace(/^Error:\\s*/, "").slice(0, 140);
 
       rec.maxAccepted = accepts(LIMIT) ? null : bisect(base, LIMIT);   // null = unbounded
       rec.minAccepted = accepts(-LIMIT) ? null : bisect(base, -LIMIT);

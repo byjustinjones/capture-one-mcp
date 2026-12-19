@@ -4,6 +4,11 @@ import { createServer } from "./server.js";
 
 async function main(): Promise<void> {
   const server = createServer();
+  const shutdown = () => {
+    server.close().catch(() => {}).finally(() => process.exit(0));
+  };
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
   await server.connect(new StdioServerTransport());
 }
 

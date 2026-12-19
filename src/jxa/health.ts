@@ -43,6 +43,7 @@ export async function healthCheck(): Promise<HealthReport> {
     // `app version` is served by Capture One's own handler, unlike `version`,
     // which JXA answers from the bundle. Short budget: a healthy app replies in
     // milliseconds, so anything slow here means the event pipe is blocked.
+    const clearedBox: { value: { reason: string; since: string } | null } = { value: null };
     const info = await runJxa<{ appVersion: string; doc: HealthReport["document"] | null }>(
       `
       const out = { appVersion: co.appVersion(), doc: null };
@@ -53,13 +54,15 @@ export async function healthCheck(): Promise<HealthReport> {
       // observeOnly: a health check must not claim the server for a document.
       // Binding here latched onto whatever was frontmost at diagnosis time and
       // then refused every later call once the user focused the right document.
-      { timeoutMs: 8_000, observeOnly: true },
+      // onSuccess runs inside the bridge's FIFO lock before any queued write
+      // wakes up, avoiding a race where a queued write still sees busy=true.
+      { timeoutMs: 8_000, observeOnly: true, onSuccess: () => { clearedBox.value = clearBusy(); } },
     );
 
     // The app answered a real Apple Event within the fixed budget, so it is no
     // longer stuck on the call that timed out. That is all this proves: the
     // earlier write may have completed, partially applied, or never started.
-    const cleared = clearBusy();
+    const cleared = clearedBox.value;
     return {
       processRunning: true,
       eventsReachable: true,

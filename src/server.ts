@@ -1,7 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 
-import { CaptureOneError, documentLock } from "./jxa/bridge.js";
+import { CaptureOneError, documentLock, samePath } from "./jxa/bridge.js";
 import { healthCheck } from "./jxa/health.js";
 import { DEFAULT_MAX_TARGETS, isAllowed, loadConfig, type RiskLevel, type ServerConfig } from "./config.js";
 import { getDocument, listDocuments, openDocument } from "./co/documents.js";
@@ -94,6 +94,9 @@ function toTarget(a: {
   variant_ids?: string[] | undefined;
   use_current_selection?: boolean | undefined;
 }): Target {
+  if (a.use_current_selection && a.variant_ids?.length) {
+    throw new Error("Provide either variant_ids or use_current_selection, not both.");
+  }
   if (a.use_current_selection) return { useCurrentSelection: true };
   if (!a.variant_ids?.length) {
     throw new Error(
@@ -107,9 +110,12 @@ function toTarget(a: {
 export function createServer(config: ServerConfig = loadConfig()): McpServer {
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION });
 
-  // Older callers (and tests) may build a config without the cap; never let
-  // that mean "no cap".
-  const maxTargets = config.maxTargets ?? DEFAULT_MAX_TARGETS;
+  // Older callers (and tests) may build a config without the cap, or pass 0/negative/NaN;
+  // never let that mean "no cap".
+  const maxTargets =
+    typeof config.maxTargets === "number" && Number.isFinite(config.maxTargets) && config.maxTargets > 0
+      ? Math.floor(config.maxTargets)
+      : DEFAULT_MAX_TARGETS;
   /** toTarget for tools that WRITE: adds the per-call cap. Explicit ids are
    *  refused here, before any Apple Event; a selection can only be counted
    *  inside Capture One, so resolveTargets enforces the same cap there, still
@@ -159,10 +165,12 @@ export function createServer(config: ServerConfig = loadConfig()): McpServer {
         annotations: {
           readOnlyHint: risk === "read",
           // MCP's destructiveHint defaults to true and means "may perform
-          // destructive updates", not "irreversible". Every non-read tier here
-          // overwrites values or app state, so only pure reads may claim false.
-          destructiveHint: risk !== "read",
+          // destructive updates", not "irreversible". View-only tools only
+          // change focus or selection in Capture One without modifying image
+          // or catalog data, so only data and destructive tiers claim true.
+          destructiveHint: risk === "data" || risk === "destructive",
           idempotentHint: risk === "read" || risk === "view",
+          openWorldHint: false,
         },
       },
       (async (input: z.objectOutputType<S, z.ZodTypeAny>) => {
@@ -210,7 +218,7 @@ export function createServer(config: ServerConfig = loadConfig()): McpServer {
             return { mode: "auto", documentId: null, note: "Will bind to the first document it touches." };
           }
           const mismatch =
-            lock.documentId && health.document && health.document.id !== lock.documentId;
+            lock.documentId && health.document && !samePath(health.document.id, lock.documentId);
           return {
             mode: lock.mode,
             documentId: lock.documentId,
@@ -224,9 +232,11 @@ export function createServer(config: ServerConfig = loadConfig()): McpServer {
               : {}),
           };
         })(),
-        note: config.allowData
-          ? undefined
-          : "Server is in read-only mode. Set CAPTURE_ONE_MCP_ALLOW_WRITE=1 to enable editing tools.",
+        ...(!config.allowData
+          ? {
+              note: "Server is in read-only mode. Set CAPTURE_ONE_MCP_ALLOW_WRITE=1 to enable editing tools.",
+            }
+          : {}),
       };
     },
   );
@@ -264,6 +274,10 @@ export function createServer(config: ServerConfig = loadConfig()): McpServer {
         .string()
         .describe("Absolute path to the .cosessiondb or .cocatalogdb file")
         .refine((p) => p.startsWith("/"), "Path must be absolute")
+        .refine(
+          (p) => !/(?:^|\/)\.\.(?:\/|$)/.test(p) && !p.includes("\0"),
+          "Path must not contain '..' segments or NUL bytes",
+        )
         .refine(
           (p) => /\.(cosessiondb|cocatalogdb)$/i.test(p),
           "Must be a .cosessiondb or .cocatalogdb file",
@@ -303,8 +317,9 @@ export function createServer(config: ServerConfig = loadConfig()): McpServer {
     "read",
     "List variants (the editable instances of images) with filtering and pagination. This is " +
       "the main way to find images. Filter by rating, color tag, pick flag, filename or " +
-      "extension; request extra field groups only when needed, since those cost a round trip " +
-      "per variant.",
+      "extension; collection/document scopes bulk-read metadata for up to 2,000 variants " +
+      "(falling back to per-variant reads beyond that or for scope 'selection'), while extra " +
+      "field groups hydrate only the returned page.",
     {
       scope: z
         .enum(["collection", "document", "selection"])
@@ -322,9 +337,9 @@ export function createServer(config: ServerConfig = loadConfig()): McpServer {
       min_rating: z.number().int().min(0).max(5).optional(),
       max_rating: z.number().int().min(0).max(5).optional(),
       color_tags: z
-        .array(z.number().int())
+        .array(z.number().int().min(0).max(8))
         .optional()
-        .describe("Match any of these color tag indices (0 = none)"),
+        .describe("Match any of these color tag indices (0 = none, 1–8 = color tags)"),
       pick: z.boolean().optional().describe("Filter on the pick flag"),
       name_contains: z.string().optional(),
       extensions: z
@@ -832,7 +847,13 @@ export function createServer(config: ServerConfig = loadConfig()): McpServer {
       "because an armed recipe outlives this session and is used by the next Process in the UI.",
     {
       recipe: z.string().describe("Recipe name, from co_list_recipes"),
-      settings: z.record(z.union([z.number(), z.boolean(), z.string()])),
+      settings: z
+        .record(z.union([z.number(), z.boolean(), z.string()]))
+        .describe(
+          "Map of snake_case recipe property names to values; see co_list_recipe_properties for " +
+            "all 39 writable keys and allowed values ('app' is excluded). Note: macOS sRGB ICC " +
+            "profile name is 'sRGB Color Space Profile' (not 'sRGB IEC61966-2.1').",
+        ),
       acknowledge_overwrites_originals: z
         .boolean()
         .default(false)
@@ -968,7 +989,7 @@ export function createServer(config: ServerConfig = loadConfig()): McpServer {
       "Uses a private temporary export recipe and folder. Requires write access; " +
       "does not change image adjustments. Cleanup may be deferred while processing remains active. " +
       "Optionally also saves the JPEG to output_path (absolute, ending .jpg, in an existing folder, " +
-      "not inside the session's Capture folder, no '..'); an existing file there is refused unless " +
+      "not inside the session's Capture folder or the source image's folder, no '..'); an existing file there is refused unless " +
       "overwrite is true. The result then includes savedTo. Set return_image false to get only the " +
       "text metadata, e.g. when saving many renders to disk.",
     {
@@ -983,7 +1004,7 @@ export function createServer(config: ServerConfig = loadConfig()): McpServer {
     },
     async a => ({
       preview: await renderPreview({ documentId: a.document_id, variantId: a.variant_id,
-        maxEdge: a.max_edge, waitSeconds: a.wait_seconds,
+        maxEdge: a.max_edge, waitSeconds: a.wait_seconds, returnImage: a.return_image,
         ...(a.output_path !== undefined ? { outputPath: a.output_path, overwrite: a.overwrite } : {}) }),
       returnImage: a.return_image,
     }),

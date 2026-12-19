@@ -57,14 +57,18 @@ export async function listLayers(target: Target): Promise<unknown> {
       const info = describeVariant(v);
       info.layers = v.layers().map(function (l, i) {
         const snapshot = readAdjustments(l);
+        let enabled = null;
+        try { enabled = Boolean(l.enabled()); } catch (e) {}
+        let opacity = null;
+        try { opacity = l.opacity(); } catch (e) {}
         const row = {
           adjustments: snapshot.values,
           adjustmentReadErrors: snapshot.errors,
           index: i,
           name: String(l.name()),
           kind: String(l.kind()),
-          enabled: Boolean(l.enabled()),
-          opacity: l.opacity(),
+          enabled: enabled,
+          opacity: opacity,
         };
         try {
           const lr = l.lumaRange();
@@ -158,11 +162,22 @@ export async function setLayer(
       let actual = null;
       let readOk = false;
       try { actual = layer[key](); readOk = true; } catch (e) { err = err || "read-back failed: " + String(e); }
+      let matched = false;
       if (readOk) {
-        if (key === "name") actual = String(actual);
-        else if (key === "enabled") actual = Boolean(actual);
+        if (key === "name") {
+          actual = String(actual);
+          matched = actual.normalize("NFC") === String(want).normalize("NFC");
+        } else if (key === "enabled") {
+          actual = Boolean(actual);
+          matched = actual === want;
+        } else if (typeof actual === "number" && typeof want === "number") {
+          actual = Math.round(actual * 1e6) / 1e6;
+          matched = Math.abs(want - actual) <= 1e-5 * Math.max(1, Math.abs(want)) + 1e-9;
+        } else {
+          matched = actual === want;
+        }
       }
-      const entry = { requested: want, actual: actual, matched: readOk && actual === want };
+      const entry = { requested: want, actual: actual, matched: matched };
       if (err) entry.note = err;
       applied[key] = entry;
     }
@@ -205,7 +220,7 @@ export async function maskOperation(
     else if (op === "rasterize") co.rasterizeMask(layer);
     else if (op === "feather") co.featherMask(layer, { amount: args.amount });
     else if (op === "refine") co.refineMask(layer, { amount: args.amount });
-    else throw new Error("Unknown mask operation '" + op + "'.");
+    else throw new Error("CO_MCP_REFUSED: Unknown mask operation '" + op + "'.");
 
     return {
       variant: describeVariant(v),
@@ -251,23 +266,39 @@ export async function setLumaRange(ref: LayerRef, fields: Record<string, number 
     const layers = picked.layers;
     const layer = picked.layer;
     const lr = layer.lumaRange();
-    const applied = {};
     const keys = Object.keys(args.fields);
+    // Write the whole luma-range patch first, then read all fields back so
+    // cross-field clamping (e.g. rangeLow <= rangeHigh) is caught.
+    const writeErr = {};
     for (let i = 0; i < keys.length; i++) {
-      const jxaKey = args.map[keys[i]];
-      const want = args.fields[keys[i]];
-      let err = null;
-      try { lr[jxaKey] = want; } catch (e) { err = String(e).replace(/^Error:\\s*/, ""); }
+      const k = keys[i];
+      const jxaKey = args.map[k];
+      try { lr[jxaKey] = args.fields[k]; } catch (e) { writeErr[k] = String(e).replace(/^Error:\\s*/, ""); }
+    }
+    const applied = {};
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      const jxaKey = args.map[k];
+      const want = args.fields[k];
+      let err = writeErr[k] || null;
       let actual = null;
       let readOk = false;
-      try { actual = lr[jxaKey](); readOk = true; } catch (e) { err = err || "read-back failed"; }
+      try { actual = lr[jxaKey](); readOk = true; } catch (e) { err = err || "read-back failed: " + String(e); }
+      let matched = false;
       if (readOk) {
-        if (typeof actual === "number") actual = Math.round(actual * 1e6) / 1e6;
-        if (typeof want === "boolean") actual = Boolean(actual);
+        if (typeof actual === "number" && typeof want === "number") {
+          actual = Math.round(actual * 1e6) / 1e6;
+          matched = Math.abs(want - actual) <= 1e-5 * Math.max(1, Math.abs(want)) + 1e-9;
+        } else if (typeof want === "boolean") {
+          actual = Boolean(actual);
+          matched = actual === want;
+        } else {
+          matched = actual === want;
+        }
       }
-      const entry = { requested: want, actual: actual, matched: readOk && actual === want };
+      const entry = { requested: want, actual: actual, matched: matched };
       if (err) entry.note = err;
-      applied[keys[i]] = entry;
+      applied[k] = entry;
     }
     return { variant: describeVariant(v), layerIndex: args.ref.layerIndex, applied: applied };
     `,
@@ -305,11 +336,22 @@ export async function applyStyleToLayer(ref: LayerRef, named: string): Promise<u
     const v = picked.variant;
     const layers = picked.layers;
     const layer = picked.layer;
-    co.applyStyle(layer, { named: args.named });
+    // Resolve accented style names across NFC/NFD forms against availableStyles
+    // when reachable, falling back to the caller-supplied name otherwise.
+    let styleName = String(args.named);
+    try {
+      const wanted = styleName.normalize("NFC").toLowerCase();
+      const avail = co.availableStyles();
+      for (let i = 0; i < avail.length; i++) {
+        const s = String(avail[i]);
+        if (s.normalize("NFC").toLowerCase() === wanted) { styleName = s; break; }
+      }
+    } catch (e) {}
+    co.applyStyle(layer, { named: styleName });
     return {
       variant: describeVariant(v),
       layerIndex: args.ref.layerIndex,
-      style: args.named,
+      style: styleName,
       accepted: true,
       note: "Styles are opaque -- the dictionary exposes names only, so the resulting adjustment " +
             "values are the only observable effect. Read them with co_list_layers.",
@@ -342,7 +384,11 @@ export async function createPeopleMask(
         try {
           if (Object.keys(params).length) co.createPeopleMask(v, params);
           else co.createPeopleMask(v);
-        } catch (e) { error = String(e).replace(/^Error:\\s*/, ""); }
+        } catch (e) {
+          const msg = String(e).replace(/^Error:\\s*/, "");
+          if (/CO_MCP_|AppleEvent timed out|-1712|-1743|-600|-609/i.test(msg)) throw e;
+          error = msg;
+        }
 
         const after = v.layers().map(function (l, i) {
           return { index: i, name: String(l.name()), kind: String(l.kind()), enabled: Boolean(l.enabled()) };
@@ -390,7 +436,7 @@ export async function deleteLayer(ref: LayerRef): Promise<unknown> {
     const layers = picked.layers;
     const layer = picked.layer;
     if (String(layer.kind()) === "background") {
-      throw new Error("The background layer cannot be deleted.");
+      throw new Error("CO_MCP_REFUSED: The background layer cannot be deleted.");
     }
     const removedName = String(layer.name());
     const before = layers.length;

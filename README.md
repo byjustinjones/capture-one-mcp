@@ -79,7 +79,7 @@ These tools are always available; none of them modifies image data.
 | `co_list_keywords` | Keywords in the current document |
 | `co_list_adjustments` | The 83 adjustment properties with types and measured ranges |
 | `co_list_layers` | Layers on variants, with luma-range settings and all registered scalar adjustments |
-| `co_list_recipe_properties` | The 40 writable recipe properties |
+| `co_list_recipe_properties` | The 39 writable recipe properties (`app` excluded for safety) |
 | `co_process_queue_status` | Depth of the processing queue |
 | `co_variant_output_files` | Files previously written, and whether they still exist |
 | `co_compare_variants` | Readable differences between a source variant and a candidate clone |
@@ -115,12 +115,12 @@ Editing tools, hidden unless `CAPTURE_ONE_MCP_ALLOW_WRITE=1`:
 | `co_adjust_layer` | The same, applied to a single layer |
 | `co_create_layer` | Create adjustment layers |
 | `co_set_layer` | Name, enabled, opacity |
-| `co_mask_edit` | Invert, fill, feather, refine — **not verifiable**, see below |
+| `co_mask_edit` | Invert, feather, refine — **not verifiable**, see below |
 | `co_copy_mask` | Copy a mask between layers |
 | `co_set_luma_range` / `co_clear_luma_range` | Layer mask luma range |
 | `co_apply_style_to_layer` | Apply a named style to a layer |
 | `co_create_people_mask` | AI people masking |
-| `co_configure_recipe` | Recipe settings, validated and read back |
+| `co_configure_recipe` | Recipe settings, validated and read back (overwrite requires destructive opt-in) |
 | `co_process_variants` | Render to disk, polling the queue and reporting the files written |
 | `co_export_originals` | Copy originals out |
 | `co_import_images` | Import image files (paths validated; `require_destination_type` refuses before importing if the destination differs) |
@@ -128,13 +128,16 @@ Editing tools, hidden unless `CAPTURE_ONE_MCP_ALLOW_WRITE=1`:
 | `co_render_preview` | Render one variant to a bounded sRGB JPEG returned as an MCP image; optionally also saved to `output_path` (`return_image: false` for metadata only) |
 | `co_open_document` | Open a session or catalog by path |
 
-`co_process_variants` checks the effective recipe before submitting work. Recipes
-with `existing_files: overwrite` require `CAPTURE_ONE_MCP_ALLOW_DESTRUCTIVE=1`
-as well, regardless of destination: custom paths and folder aliases can also
-reach originals. `add suffix` and `skip` recipes need ordinary write access only.
-Unreadable or unknown existing-files behavior is refused. When the recipe is
-omitted, the current recipe is resolved and explicitly submitted so another
-enabled recipe cannot bypass the check.
+`co_configure_recipe` and `co_process_variants` both check the effective recipe
+state before modifying or submitting work. Recipes with `existing_files:
+overwrite` require `CAPTURE_ONE_MCP_ALLOW_DESTRUCTIVE=1` as well, regardless of
+destination: custom paths and folder aliases can also reach originals
+(`co_configure_recipe` additionally requires `acknowledge_overwrites_originals:
+true` when rooted at `image folder`). `add suffix` and `skip` recipes need
+ordinary write access only. Unreadable or unknown existing-files behavior is
+refused. When the recipe is omitted in `co_process_variants`, the current recipe
+is resolved and explicitly submitted so another enabled recipe cannot bypass the
+check.
 
 Requiring `CAPTURE_ONE_MCP_ALLOW_DESTRUCTIVE=1` as well:
 
@@ -145,18 +148,18 @@ Requiring `CAPTURE_ONE_MCP_ALLOW_DESTRUCTIVE=1` as well:
 | `co_batch_rename` | Rename original files on disk — not undoable |
 
 Editing tools never apply to the whole document implicitly: each requires either
-explicit `variant_ids` or `use_current_selection: true`, reports every id it
-could not resolve rather than silently doing less, and returns exactly what it
-changed.
+explicit `variant_ids` or `use_current_selection: true` (never both), reports
+every id it could not resolve rather than silently doing less, and returns
+exactly what it changed.
 
 Each call touches at most `CAPTURE_ONE_MCP_MAX_TARGETS` variants (default 500),
 counting the current selection too; a larger request is refused before anything
 is written. Tools that write variant by variant (`co_set_flags`,
 `co_set_metadata`, `co_remove_keyword`, `co_adjust_variants`, `co_create_layer`,
-`co_create_people_mask`) return `status: "complete"` or, when one variant throws
-partway, `status: "incomplete"` with the entries already written, the failed
-variant's `error`, and `unattemptedIds` — rather than an error that loses the
-record of what changed.
+`co_create_people_mask`, and `co_create_candidates`) return `status: "complete"`
+or, when one variant throws partway, `status: "incomplete"` with the entries
+already written, the failure details, and the unattempted ids — rather than an
+error that loses the record of what changed.
 
 ### Keywords cannot be created via AppleScript
 

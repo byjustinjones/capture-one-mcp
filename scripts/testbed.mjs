@@ -300,24 +300,27 @@ async function restoreRecipes(base) {
     `
     const d = requireDoc();
     const rs = d.recipes();
-    for (let i = 0; i < rs.length && i < args.rows.length; i++) {
+    const byName = Object.create(null);
+    for (let i = 0; i < rs.length; i++) byName[String(rs[i].name()).normalize("NFC")] = rs[i];
+    for (let i = 0; i < args.rows.length; i++) {
       const want = args.rows[i];
+      const r = want && want.name ? byName[String(want.name).normalize("NFC")] : null;
+      if (!r) continue;
       for (let q = 0; q < args.props.length; q++) {
         const k = args.props[q];
         if (want[k] === null || want[k] === undefined) continue;
         try {
-          const cur = rs[i][k]();
+          const cur = r[k]();
           if (typeof cur === "number" && typeof want[k] === "number") {
             if (Math.abs(cur - want[k]) < 1e-9) continue;
           } else if (String(cur) === String(want[k])) continue;
         } catch (e) {}
-        try { rs[i][k] = want[k]; } catch (e) { /* reported by the re-check diff */ }
+        try { r[k] = want[k]; } catch (e) { /* reported by the re-check diff */ }
       }
     }
     if (args.currentRecipe) {
-      for (let i = 0; i < rs.length; i++) {
-        if (String(rs[i].name()) === args.currentRecipe) { d.currentRecipe = rs[i]; break; }
-      }
+      const cur = byName[String(args.currentRecipe).normalize("NFC")];
+      if (cur) d.currentRecipe = cur;
     }
     return true;
     `,
@@ -380,7 +383,8 @@ if (cmd === "snapshot") {
     if (changes.some((c) => c.id === "-")) { await restoreRecipes(base); console.log("restored recipe/document settings"); }
     if (selChanged) { await restoreSelection(base); console.log(`restored selection -> ${JSON.stringify(base.selectedIds)}`); }
     console.log(`restored ${n} variant(s); re-checking...`);
-    const left = diffRows(base, await snapshot());
+    const afterSnap = await snapshot();
+    const left = [...diffRows(base, afterSnap), ...diffRecipes(base, afterSnap)];
     console.log(left.length ? `STILL DIFFERENT: ${left.length}` : "clean -- session matches baseline");
     if (left.length) process.exit(1);
   }

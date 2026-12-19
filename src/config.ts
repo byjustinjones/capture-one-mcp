@@ -33,25 +33,40 @@ export interface ServerConfig {
 export const DEFAULT_MAX_TARGETS = 500;
 
 function envFlag(name: string): boolean {
-  const v = process.env[name];
+  const v = process.env[name]?.trim();
   return v === "1" || v?.toLowerCase() === "true";
 }
 
-function envInt(name: string, fallback: number): number {
-  const raw = process.env[name];
+function envInt(name: string, fallback: number, max?: number): number {
+  const raw = process.env[name]?.trim();
   if (!raw) return fallback;
+  if (!/^\d+$/.test(raw)) {
+    console.error(`[capture-one-mcp] ignoring invalid ${name}=${JSON.stringify(raw)}; using ${fallback}`);
+    return fallback;
+  }
   const n = Number.parseInt(raw, 10);
-  return Number.isFinite(n) && n > 0 ? n : fallback;
+  if (!Number.isSafeInteger(n) || n <= 0) {
+    console.error(`[capture-one-mcp] ignoring non-positive ${name}=${JSON.stringify(raw)}; using ${fallback}`);
+    return fallback;
+  }
+  return max !== undefined ? Math.min(n, max) : n;
 }
 
 export function loadConfig(): ServerConfig {
   // Read-only is the default posture: mutation must be opted into explicitly,
   // and irreversible verbs need a second, separate opt-in.
   const allowData = envFlag("CAPTURE_ONE_MCP_ALLOW_WRITE");
+  const destructiveRequested = envFlag("CAPTURE_ONE_MCP_ALLOW_DESTRUCTIVE");
+  if (destructiveRequested && !allowData) {
+    console.error(
+      "[capture-one-mcp] CAPTURE_ONE_MCP_ALLOW_DESTRUCTIVE is set without " +
+        "CAPTURE_ONE_MCP_ALLOW_WRITE=1; destructive tools remain disabled.",
+    );
+  }
   return {
     allowData,
-    allowDestructive: allowData && envFlag("CAPTURE_ONE_MCP_ALLOW_DESTRUCTIVE"),
-    maxVariants: envInt("CAPTURE_ONE_MCP_MAX_VARIANTS", 500),
+    allowDestructive: allowData && destructiveRequested,
+    maxVariants: envInt("CAPTURE_ONE_MCP_MAX_VARIANTS", 500, 500),
     maxTargets: envInt("CAPTURE_ONE_MCP_MAX_TARGETS", DEFAULT_MAX_TARGETS),
   };
 }

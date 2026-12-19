@@ -4,6 +4,7 @@ import { ADJUSTMENT_RANGES } from "./adjustment-ranges.js";
 import type { Target } from "./edit.js";
 
 const BY_PARAM = new Map(ADJUSTMENT_PROPERTIES.map((p) => [p.param, p]));
+const BY_JXA = new Map(ADJUSTMENT_PROPERTIES.map((p) => [p.jxa, p]));
 
 export interface AppliedProperty {
   requested: unknown;
@@ -45,14 +46,22 @@ export function knownParams(): string[] {
  * Read-back comparison rules, keyed by snake_case param.
  *
  * `temperature` and `tint` are stored at lower precision than they are accepted
- * (5500 reads back as 5500.001465), so exact equality reported every white
- * balance write as a mismatch. They match within READBACK_TOLERANCE; every other
- * real value is float32 (rotation 2.6 reads 2.599998) and matches within a
- * relative 1e-5. The four
- * colour-balance hues wrap, and a written 0 reads back as 360, so they compare
- * modulo 360. Non-numeric values must read back exactly. See docs/ADJUSTMENTS.md.
+ * (5500 reads back as 5500.001465), and `color_balance_*_saturation: 0` reads
+ * back as ~0.00003338 (docs/adjustment-round-trip.json), so exact equality or
+ * float32 epsilon near 0 reported valid writes as mismatches. They match within
+ * READBACK_TOLERANCE; every other real value is float32 (rotation 2.6 reads
+ * 2.599998) and matches within a relative 1e-5. The four colour-balance hues
+ * wrap (0 reads back as 360) and compare by circular distance modulo 360.
+ * Non-numeric values must match after NFC normalisation. See docs/ADJUSTMENTS.md.
  */
-const READBACK_TOLERANCE: Record<string, number> = { temperature: 0.01, tint: 0.01 };
+const READBACK_TOLERANCE: Record<string, number> = {
+  temperature: 0.01,
+  tint: 0.01,
+  color_balance_master_saturation: 0.0001,
+  color_balance_shadow_saturation: 0.0001,
+  color_balance_midtone_saturation: 0.0001,
+  color_balance_highlight_saturation: 0.0001,
+};
 
 function comparisonArgs(jxa: Record<string, unknown>): {
   paramFor: Record<string, string>; tolerance: Record<string, number>; modular: Record<string, boolean>;
@@ -61,7 +70,7 @@ function comparisonArgs(jxa: Record<string, unknown>): {
   const tolerance: Record<string, number> = {};
   const modular: Record<string, boolean> = {};
   for (const j of Object.keys(jxa)) {
-    const param = ADJUSTMENT_PROPERTIES.find((p) => p.jxa === j)?.param ?? j;
+    const param = BY_JXA.get(j)?.param ?? j;
     paramFor[j] = param;
     if (READBACK_TOLERANCE[param] !== undefined) tolerance[j] = READBACK_TOLERANCE[param];
     if (ADJUSTMENT_RANGES[param]?.modular) modular[j] = true;
@@ -77,7 +86,13 @@ function validate(patch: Record<string, unknown>): { jxa: Record<string, unknown
     if (value === undefined || value === null) continue;
     const prop = BY_PARAM.get(param);
     if (!prop) {
-      const near = knownParams().filter((p) => p.includes(param) || param.includes(p)).slice(0, 5);
+      const flat = param.replace(/_/g, "").toLowerCase();
+      const near = knownParams()
+        .filter((p) => {
+          const pf = p.replace(/_/g, "").toLowerCase();
+          return pf === flat || pf.includes(flat) || flat.includes(pf) || p.includes(param) || param.includes(p);
+        })
+        .slice(0, 5);
       throw new Error(
         `Unknown adjustment '${param}'.` + (near.length ? ` Did you mean: ${near.join(", ")}?` : "") +
           ` Use co_list_adjustments to see all ${ADJUSTMENT_PROPERTIES.length} properties.`,
@@ -85,7 +100,7 @@ function validate(patch: Record<string, unknown>): { jxa: Record<string, unknown
     }
 
     if (prop.kind === "enum") {
-      if (!prop.values?.includes(String(value))) {
+      if (typeof value !== "string" || !prop.values?.includes(value)) {
         throw new Error(`'${param}' must be one of: ${prop.values?.join(", ")}. Got ${JSON.stringify(value)}.`);
       }
     } else if (prop.kind === "boolean") {
@@ -95,6 +110,9 @@ function validate(patch: Record<string, unknown>): { jxa: Record<string, unknown
     } else {
       if (typeof value !== "number" || !Number.isFinite(value)) {
         throw new Error(`'${param}' must be a number. Got ${JSON.stringify(value)}.`);
+      }
+      if (prop.kind === "integer" && !Number.isInteger(value)) {
+        throw new Error(`'${param}' must be an integer. Got ${value}.`);
       }
       const range = ADJUSTMENT_RANGES[param];
       if (range?.allowed && !range.allowed.includes(value)) {
@@ -157,17 +175,27 @@ export async function adjustLayer(
       return String(x);
     }
 
-    // temperature/tint match within a tolerance (they are requantised on
-    // store); the colour-balance hues compare modulo 360 (0 reads back as 360).
+    // temperature/tint/color_balance_*_saturation match within a tolerance
+    // (they are requantised on store); the colour-balance hues compare by
+    // circular distance modulo 360 (0 reads back as 360, float32 noise may wrap).
     function same(key, want, actual) {
       if (typeof want === "number" && typeof actual === "number") {
-        if (args.modular && args.modular[key]) return norm(((want % 360) + 360) % 360) === norm(((actual % 360) + 360) % 360);
+        if (args.modular && args.modular[key]) {
+          var wa = ((want % 360) + 360) % 360;
+          var ac = ((actual % 360) + 360) % 360;
+          var diff = Math.abs(wa - ac);
+          if (diff > 180) diff = 360 - diff;
+          return diff <= 1e-5 * 360 + 1e-9;
+        }
         // The epsilon absorbs float noise in the subtraction itself, so a
         // difference of exactly the tolerance is not rejected as 0.0100000001.
         if (args.tolerance && args.tolerance[key] !== undefined) return Math.abs(want - actual) <= args.tolerance[key] + 1e-9;
         // Everything else is stored as float32, so 2.6 reads back as 2.599998:
         // match within float precision rather than exactly.
         return Math.abs(want - actual) <= 1e-5 * Math.max(1, Math.abs(want)) + 1e-9;
+      }
+      if (typeof want === "string" && typeof actual === "string") {
+        return want.normalize("NFC") === actual.normalize("NFC");
       }
       return want === actual;
     }
@@ -245,17 +273,27 @@ export async function adjustVariants(
       return String(x);
     }
 
-    // temperature/tint match within a tolerance (they are requantised on
-    // store); the colour-balance hues compare modulo 360 (0 reads back as 360).
+    // temperature/tint/color_balance_*_saturation match within a tolerance
+    // (they are requantised on store); the colour-balance hues compare by
+    // circular distance modulo 360 (0 reads back as 360, float32 noise may wrap).
     function same(key, want, actual) {
       if (typeof want === "number" && typeof actual === "number") {
-        if (args.modular && args.modular[key]) return norm(((want % 360) + 360) % 360) === norm(((actual % 360) + 360) % 360);
+        if (args.modular && args.modular[key]) {
+          var wa = ((want % 360) + 360) % 360;
+          var ac = ((actual % 360) + 360) % 360;
+          var diff = Math.abs(wa - ac);
+          if (diff > 180) diff = 360 - diff;
+          return diff <= 1e-5 * 360 + 1e-9;
+        }
         // The epsilon absorbs float noise in the subtraction itself, so a
         // difference of exactly the tolerance is not rejected as 0.0100000001.
         if (args.tolerance && args.tolerance[key] !== undefined) return Math.abs(want - actual) <= args.tolerance[key] + 1e-9;
         // Everything else is stored as float32, so 2.6 reads back as 2.599998:
         // match within float precision rather than exactly.
         return Math.abs(want - actual) <= 1e-5 * Math.max(1, Math.abs(want)) + 1e-9;
+      }
+      if (typeof want === "string" && typeof actual === "string") {
+        return want.normalize("NFC") === actual.normalize("NFC");
       }
       return want === actual;
     }

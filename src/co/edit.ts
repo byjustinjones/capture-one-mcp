@@ -142,7 +142,7 @@ export async function setMetadata(
             previous: previous,
             requested: want,
             actual: actual,
-            matched: readOk && actual === want,
+            matched: readOk && actual.normalize("NFC") === want.normalize("NFC"),
           };
           if (err) entry.note = err;
           changes[args.fieldFor[key]] = entry;
@@ -188,18 +188,18 @@ export async function applyKeyword(target: Target, keyword: string): Promise<Edi
     const targets = resolved.targets;
     const notFound = resolved.notFound;
 
-    const wantedName = String(args.keyword).toLowerCase();
+    const wantedName = String(args.keyword).normalize("NFC").toLowerCase();
     const existing = d.keywords();
     let kw = null;
     for (let i = 0; i < existing.length; i++) {
-      if (String(existing[i].name()).toLowerCase() === wantedName) { kw = existing[i]; break; }
+      if (String(existing[i].name()).normalize("NFC").toLowerCase() === wantedName) { kw = existing[i]; break; }
     }
 
     if (!kw) {
       const names = [];
       for (let i = 0; i < existing.length && i < 30; i++) names.push(String(existing[i].name()));
       throw new Error(
-        "No keyword named '" + args.keyword + "' in this document. Capture One's scripting " +
+        "CO_MCP_REFUSED: No keyword named '" + args.keyword + "' in this document. Capture One's scripting " +
         "interface cannot create keywords -- add it in the Capture One UI first, or import a " +
         "keyword list. Existing keywords: " + (names.length ? names.join(", ") : "(none)")
       );
@@ -236,16 +236,16 @@ export async function applyKeyword(target: Target, keyword: string): Promise<Edi
  * on a document with a keyword added through the UI.
  */
 export async function removeKeyword(target: Target, keyword: string): Promise<
-  EditResult & { documentKeywordSurvives: boolean }
+  EditResult & { documentKeywordSurvives: boolean | null }
 > {
-  return runJxa<EditResult & { documentKeywordSurvives: boolean }>(
+  return runJxa<EditResult & { documentKeywordSurvives: boolean | null }>(
     `
     const resolved = resolveTargets(args.target);
     const d = resolved.doc;
     const targets = resolved.targets;
     const notFound = resolved.notFound;
 
-    const wantedName = String(args.keyword).toLowerCase();
+    const wantedName = String(args.keyword).normalize("NFC").toLowerCase();
     const affected = [];
 
     let stopped = null;
@@ -255,7 +255,7 @@ export async function removeKeyword(target: Target, keyword: string): Promise<
         const kws = v.keywords();
         let removed = false;
         for (let k = kws.length - 1; k >= 0; k--) {
-          if (String(kws[k].name()).toLowerCase() === wantedName) {
+          if (String(kws[k].name()).normalize("NFC").toLowerCase() === wantedName) {
             co.delete(kws[k]);
             removed = true;
           }
@@ -270,11 +270,14 @@ export async function removeKeyword(target: Target, keyword: string): Promise<
       }
     }
 
-    let survives = false;
-    const after = d.keywords();
-    for (let i = 0; i < after.length; i++) {
-      if (String(after[i].name()).toLowerCase() === wantedName) { survives = true; break; }
-    }
+    let survives = null;
+    try {
+      survives = false;
+      const after = d.keywords();
+      for (let i = 0; i < after.length; i++) {
+        if (String(after[i].name()).normalize("NFC").toLowerCase() === wantedName) { survives = true; break; }
+      }
+    } catch (e) { survives = null; }
 
     const out = {
       status: stopped ? "incomplete" : "complete",

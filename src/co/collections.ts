@@ -46,19 +46,22 @@ export async function setCurrentCollection(nameOrId: string): Promise<Collection
   return runJxa<CollectionSummary>(
     `
     const d = requireDoc();
-    const wanted = String(args.nameOrId).toLowerCase();
+    const wantedRaw = String(args.nameOrId).normalize("NFC");
+    const wanted = wantedRaw.toLowerCase();
     const cols = d.collections();
     for (let i = 0; i < cols.length; i++) {
       const c = cols[i];
-      if (String(c.name()).toLowerCase() === wanted || String(c.id()) === args.nameOrId) {
+      if (String(c.name()).normalize("NFC").toLowerCase() === wanted || String(c.id()).normalize("NFC") === wantedRaw) {
         d.currentCollection = c;
+        let folder = null;
+        try { const f = c.folder(); folder = f ? String(f) : null; } catch (e) {}
         return {
           name: String(c.name()), id: String(c.id()), kind: String(c.kind()),
-          user: Boolean(c.user()), variantCount: -1, folder: null, isCurrent: true,
+          user: Boolean(c.user()), variantCount: -1, folder: folder, isCurrent: true,
         };
       }
     }
-    throw new Error("No collection named or with id '" + args.nameOrId + "'");
+    throw new Error("CO_MCP_REFUSED: No collection named or with id '" + args.nameOrId + "'");
     `,
     { args: { nameOrId }, mutating: true },
   );

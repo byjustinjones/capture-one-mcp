@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {readFileSync, constants} from 'node:fs';
-import {lstat, mkdir, mkdtemp, open, readFile, realpath, rm, stat, symlink, writeFile} from 'node:fs/promises';
+import {lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, stat, symlink, unlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {basename, dirname, join} from 'node:path';
 import {randomUUID} from 'node:crypto';
@@ -33,8 +33,8 @@ function harness({batch='batch-1', badSetting=false, wrongDoc=false, size=jpeg, 
   if (body.includes('co.process')&&submissions&&fileAtPoll===null) await writeFile(join(folder,'preview.jpg'),size);
   return value;
  };
- const names=['runJxa','constants','lstat','mkdtemp','open','realpath','rm','stat','tmpdir','basename','dirname','join','randomUUID','jpegDimensions','MAX_BYTES','CaptureOneError','drainTracker'];
- const run=new Function(...names,compiled+'\nreturn renderPreview;')(runJxa,constants,lstat,mkdtemp,open,realpath,rm,stat,tmpdir,basename,dirname,join,randomUUID,jpegDimensions,8*1024*1024,CaptureOneError,drainTracker);
+ const names=['runJxa','constants','lstat','mkdtemp','open','realpath','rename','rm','stat','unlink','tmpdir','basename','dirname','join','randomUUID','jpegDimensions','MAX_BYTES','CaptureOneError','drainTracker'];
+ const run=new Function(...names,compiled+'\nreturn renderPreview;')(runJxa,constants,lstat,mkdtemp,open,realpath,rename,rm,stat,unlink,tmpdir,basename,dirname,join,randomUUID,jpegDimensions,8*1024*1024,CaptureOneError,drainTracker);
  return {run:opts=>run({documentId:'doc',variantId:'1',...opts}),stats:()=>({submissions,deletions,folder,polls}),cleanup:()=>folder?rm(folder,{recursive:true,force:true}):null};
 }
 test('preview validates identifiers and bounds before work',async()=>{

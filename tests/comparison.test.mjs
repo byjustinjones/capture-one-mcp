@@ -64,7 +64,10 @@ test("tool reads supplied ids sequentially and catches a document switch without
     return value;
   };
   let source = await readFile(new URL("../src/co/comparison.ts", import.meta.url), "utf8");
-  source = source.replace('import { getVariant } from "./variants.js";', 'const getVariant = globalThis.__comparisonReader;').replace('"./adjustment-properties.js"', JSON.stringify(new URL("../dist/co/adjustment-properties.js", import.meta.url).href));
+  source = source
+    .replace('import { getVariant } from "./variants.js";', 'const getVariant = globalThis.__comparisonReader;')
+    .replace('"../jxa/bridge.js"', JSON.stringify(new URL("../dist/jxa/bridge.js", import.meta.url).href))
+    .replace('"./adjustment-properties.js"', JSON.stringify(new URL("../dist/co/adjustment-properties.js", import.meta.url).href));
   const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } }).outputText;
   const { compareVariants } = await import(`data:text/javascript;base64,${Buffer.from(js).toString("base64")}`);
   await assert.rejects(compareVariants({ documentId: "/photos", sourceVariantId: "1", candidateVariantId: "2" }), /document identity/);

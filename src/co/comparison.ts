@@ -1,3 +1,4 @@
+import { CaptureOneError, samePath, sameText } from "../jxa/bridge.js";
 import { getVariant } from "./variants.js";
 import { ADJUSTMENT_PROPERTIES } from "./adjustment-properties.js";
 
@@ -17,11 +18,17 @@ function record(value: unknown): Snapshot {
 /** Pure, conservative comparison of read snapshots, never a restorable edit backup. */
 export function compareVariantSnapshots(source: Snapshot, candidate: Snapshot) {
   const sd = record(source.document), cd = record(candidate.document);
-  if (!sd.id || !sd.name || sd.id !== cd.id || sd.name !== cd.name) {
-    throw new Error("Cannot compare variants without matching document identity.");
+  if (
+    typeof sd.id !== "string" || !sd.id ||
+    typeof sd.name !== "string" || !sd.name ||
+    typeof cd.id !== "string" || !cd.id ||
+    typeof cd.name !== "string" || !cd.name ||
+    !samePath(sd.id, cd.id) || !sameText(sd.name, cd.name)
+  ) {
+    throw new CaptureOneError("Cannot compare variants without matching document identity.", "WRONG_DOCUMENT");
   }
   const sourcePath = record(source.image).path, candidatePath = record(candidate.image).path;
-  if (typeof sourcePath !== "string" || !sourcePath || sourcePath !== candidatePath) {
+  if (typeof sourcePath !== "string" || !sourcePath || typeof candidatePath !== "string" || !samePath(sourcePath, candidatePath)) {
     throw new Error("Cannot compare variants: source image paths are unavailable or different (including RAW/JPEG pairs).");
   }
   if (!source.id || !candidate.id || source.id === candidate.id) {
@@ -83,9 +90,17 @@ export async function compareVariants(input: VariantComparisonInput) {
     throw new Error("Provide two distinct variant ids for the original and candidate.");
   }
   const source = await getVariant(input.sourceVariantId);
-  if (record(source.document).id !== input.documentId) throw new Error("Source snapshot does not match the expected document identity.");
+  const sourceDocId = record(source.document).id;
+  if (typeof sourceDocId !== "string" || !samePath(sourceDocId, input.documentId)) {
+    throw new CaptureOneError("Source snapshot does not match the expected document identity.", "WRONG_DOCUMENT");
+  }
   const candidate = await getVariant(input.candidateVariantId);
-  if (record(candidate.document).id !== input.documentId) throw new Error("Candidate snapshot does not match the expected document identity.");
-  if (source.id !== input.sourceVariantId || candidate.id !== input.candidateVariantId) throw new Error("Variant identity changed while reading comparison snapshots.");
+  const candidateDocId = record(candidate.document).id;
+  if (typeof candidateDocId !== "string" || !samePath(candidateDocId, input.documentId)) {
+    throw new CaptureOneError("Candidate snapshot does not match the expected document identity.", "WRONG_DOCUMENT");
+  }
+  if (source.id !== input.sourceVariantId || candidate.id !== input.candidateVariantId) {
+    throw new Error("Variant identity changed while reading comparison snapshots.");
+  }
   return compareVariantSnapshots(source, candidate);
 }
