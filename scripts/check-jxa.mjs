@@ -17,17 +17,24 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 
-function walk(dir) {
+function walk(dir, exts) {
   return readdirSync(dir).flatMap((e) => {
     const p = join(dir, e);
-    return statSync(p).isDirectory() ? walk(p) : p.endsWith(".ts") ? [p] : [];
+    return statSync(p).isDirectory()
+      ? walk(p, exts)
+      : exts.some((ext) => p.endsWith(ext)) ? [p] : [];
   });
 }
+
+const files = [
+  ...walk("src", [".ts"]),
+  ...walk("scripts", [".mjs"]).filter((p) => p !== join("scripts", "check-jxa.mjs")),
+];
 
 let checked = 0;
 let failed = 0;
 
-for (const file of walk("src")) {
+for (const file of files) {
   const src = readFileSync(file, "utf8");
   // Bodies passed to runJxa: the backtick-delimited argument. The generic may
   // itself contain '>' (e.g. runJxa<Omit<X, "y">>), so it cannot be matched with
@@ -89,7 +96,7 @@ for (const file of walk("src")) {
 console.log(`${checked} embedded JXA blocks checked, ${failed} failed`);
 // A file that calls runJxa but contributed no checked block means the matcher
 // missed it -- fail loudly rather than reporting a clean run over nothing.
-for (const file of walk("src")) {
+for (const file of files) {
   const src = readFileSync(file, "utf8");
   // Ignore the declaration in the bridge itself -- only call sites carry a body.
   const body = src.replace(/export\s+async\s+function\s+runJxa[\s\S]*?\{/, "");

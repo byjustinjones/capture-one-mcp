@@ -1,5 +1,5 @@
 import { constants } from "node:fs";
-import { lstat, mkdtemp, open, realpath, rm, stat } from "node:fs/promises";
+import { lstat, mkdtemp, open, realpath, rename, rm, stat, unlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -12,6 +12,8 @@ export interface PreviewOptions {
   outputPath?: string;
   /** Replace an existing regular file at outputPath. Off by default. */
   overwrite?: boolean;
+  /** Set false when saving to disk only so base64 encoding is skipped. Default true. */
+  returnImage?: boolean;
 }
 export interface PreviewResult {
   documentId: string; variantId: string; batchId: string; width: number; height: number;
@@ -49,21 +51,30 @@ export function jpegDimensions(data: Buffer): { width: number; height: number } 
 
 /** Export one explicitly identified variant through a private recipe. Requires write access. */
 export async function renderPreview(options: PreviewOptions): Promise<PreviewResult> {
-  const { documentId, variantId, maxEdge = 1600, waitSeconds = 60 } = options;
+  const { documentId, variantId, maxEdge = 1600, waitSeconds = 60, returnImage = true } = options;
   if (!documentId?.trim() || !variantId?.trim()) throw new Error("Explicit documentId and variantId are required.");
   if (!Number.isInteger(maxEdge) || maxEdge < 64 || maxEdge > 2560) throw new Error("maxEdge must be an integer from 64 to 2560.");
   if (!Number.isInteger(waitSeconds) || waitSeconds < 1 || waitSeconds > 120) throw new Error("waitSeconds must be an integer from 1 to 120.");
+  const normDir = (p: string) => {
+    const s = p.normalize("NFC");
+    return (s.length > 1 ? s.replace(/\/+$/, "") : s).toLowerCase();
+  };
+  const isInsideDir = (candidate: string, dir: string) => {
+    if (!dir) return false;
+    const cp = normDir(candidate), dp = normDir(dir);
+    return cp === dp || cp.startsWith(dp + "/");
+  };
   // output_path is checked before anything is created or submitted, so a bad
   // path costs nothing. The write itself re-checks (O_EXCL / O_NOFOLLOW)
   // because the filesystem can change during the render.
   const { outputPath, overwrite = false } = options;
   let outputReal: string | null = null;
   if (outputPath !== undefined) {
-    if (typeof outputPath !== "string" || !outputPath.startsWith("/") || !/\.jpg$/i.test(outputPath))
+    if (typeof outputPath !== "string" || outputPath.includes("\0") || !outputPath.startsWith("/") || !/\.jpg$/i.test(outputPath))
       throw new Error("output_path must be an absolute path ending in .jpg.");
     // Refused outright rather than normalised: a path that climbs out of
     // where it appears to point is not one to write a file to.
-    if (outputPath.includes("..")) throw new Error("output_path must not contain '..'.");
+    if (/(?:^|\/)\.\.(?:\/|$)/.test(outputPath)) throw new Error("output_path must not contain '..'.");
     const parent = await realpath(dirname(outputPath)).catch(() => null);
     if (!parent || !(await stat(parent)).isDirectory())
       throw new Error(`output_path's folder '${dirname(outputPath)}' does not exist; create it first.`);
@@ -80,17 +91,18 @@ export async function renderPreview(options: PreviewOptions): Promise<PreviewRes
     // case the document changes in between.
     const capturesRaw = await runJxa<string | null>(`
       const d = requireDoc();
-      if (String(d.id()) !== args.documentId) throw new Error("CO_MCP_WRONG_DOCUMENT: preview document does not match the front document.");
+      function normDoc(s) { s = String(s).normalize("NFC"); while (s.length > 1 && s.slice(-1) === "/") s = s.slice(0, -1); return s; }
+      if (normDoc(d.id()) !== normDoc(args.documentId)) throw new Error("CO_MCP_WRONG_DOCUMENT: preview document does not match the front document.");
       let c = null;
       try { c = d.captures(); } catch (e) {}
       return c ? String(c) : null;
     `, {args: {documentId}, timeoutMs: 10_000});
     let captures = capturesRaw && capturesRaw !== "missing value" ? capturesRaw : "";
-    while (captures.endsWith("/")) captures = captures.slice(0, -1);
+    while (captures.length > 1 && captures.endsWith("/")) captures = captures.slice(0, -1);
     const capturesReal = captures ? await realpath(captures).catch(() => captures) : "";
     for (const p of [outputPath!, outputReal]) {
       for (const c of new Set([captures, capturesReal])) {
-        if (c && (p === c || p.startsWith(c + "/")))
+        if (isInsideDir(p, c))
           throw new Error(`output_path is inside this session's Capture folder ('${captures}'); choose another folder. Nothing was rendered.`);
       }
     }
@@ -105,42 +117,81 @@ export async function renderPreview(options: PreviewOptions): Promise<PreviewRes
   // not appeared yet, and deleting the recipe under such a job is the mistake
   // cleanup must never make.
   let completed = false;
+  let preSubmitRefusal = false;
   let batchId = "";
   let result: PreviewResult | undefined;
   let failure: unknown;
   try {
     const started = await runJxa<{batchId: string}>(`
+      function normDoc(s) {
+        s = String(s).normalize("NFC");
+        while (s.length > 1 && s.slice(-1) === "/") s = s.slice(0, -1);
+        return s;
+      }
+      function normDirLower(s) { return normDoc(s).toLowerCase(); }
       const resolved = resolveTargets({variantIds: [args.variantId]});
       const d = resolved.doc;
-      if (String(d.id()) !== args.documentId) throw new Error("CO_MCP_WRONG_DOCUMENT: preview document does not match the front document.");
-      if (resolved.targets.length !== 1 || resolved.notFound.length) throw new Error("Preview variant was not found.");
+      if (normDoc(d.id()) !== normDoc(args.documentId)) throw new Error("CO_MCP_WRONG_DOCUMENT: preview document does not match the front document.");
+      if (resolved.targets.length !== 1 || resolved.notFound.length) throw new Error("CO_MCP_REFUSED: Preview variant was not found; no processing submitted.");
       // Never save a preview among the originals: a stray JPEG in the Capture
-      // folder is imported into the session as if it were a capture. Only a
-      // session has one; on a catalog the read fails and there is nothing to check.
+      // folder is imported into the session as if it were a capture, and on a
+      // catalog (which has no Capture folder) saving into the source image's
+      // folder could overwrite a camera JPEG original.
       if (args.outputPaths.length) {
         let captures = null;
         try { captures = d.captures(); } catch (e) {}
         captures = captures ? String(captures) : "";
-        while (captures.slice(-1) === "/") captures = captures.slice(0, -1);
         if (captures && captures !== "missing value") {
+          const capNorm = normDirLower(captures);
           for (let i = 0; i < args.outputPaths.length; i++) {
-            const p = args.outputPaths[i];
-            if (p === captures || p.indexOf(captures + "/") === 0)
+            const p = normDirLower(args.outputPaths[i]);
+            if (p === capNorm || p.indexOf(capNorm + "/") === 0)
               throw new Error("CO_MCP_REFUSED: output_path is inside this session's Capture folder ('" + captures + "'); choose another folder. Nothing was rendered.");
+          }
+        }
+        let imgPath = null;
+        try { imgPath = String(resolved.targets[0].parentImage().path()); } catch (e) {}
+        if (imgPath && imgPath !== "missing value" && imgPath.indexOf("/") !== -1) {
+          const imgDir = normDirLower(imgPath.slice(0, imgPath.lastIndexOf("/")) || "/");
+          for (let i = 0; i < args.outputPaths.length; i++) {
+            const p = normDirLower(args.outputPaths[i]);
+            if (p === imgDir || p.indexOf(imgDir + "/") === 0)
+              throw new Error("CO_MCP_REFUSED: output_path is inside the source image's folder; choose another folder. Nothing was rendered.");
           }
         }
       }
       const current = d.currentRecipe();
       const currentName = current ? String(current.name()) : null;
-      const r = co.make({new: "recipe", at: d, withProperties: {name: args.recipeName, enabled: false}});
+      // Snapshot other recipes' enabled flags before creating the private
+      // recipe: Capture One 16.8.6+ can uncheck previously enabled recipes
+      // when a new recipe is created, which would silently alter UI exports.
+      const enabledBefore = [];
+      try {
+        const existingRecipes = d.recipes();
+        for (let i = 0; i < existingRecipes.length; i++) {
+          try { enabledBefore.push([existingRecipes[i], Boolean(existingRecipes[i].enabled())]); } catch (e) {}
+        }
+      } catch (e) {}
+      let r;
+      try {
+        r = co.make({new: "recipe", at: d, withProperties: {name: args.recipeName, enabled: false}});
+      } catch (e) {
+        throw new Error("CO_MCP_REFUSED: Could not create preview recipe (" + String(e) + "); no processing submitted.");
+      }
       // Everything up to co.process is provably PRE-submission: if it fails,
       // nothing was queued, so the private recipe must be removed here. Leaving
       // it to the caller's cleanup -- which only runs once the queue has drained
       // -- leaked one "MCP Preview <uuid>" recipe into the user's document on
       // every failed configuration, permanently.
       try {
-        // Some versions select newly created recipes. Restore immediately, before processing.
-        if (currentName && String(d.currentRecipe().name()) !== currentName) d.currentRecipe = current;
+        // Some versions select newly created recipes or uncheck existing ones.
+        // Restore both immediately, before processing.
+        if (currentName && String(d.currentRecipe().name()).normalize("NFC") !== currentName.normalize("NFC")) d.currentRecipe = current;
+        for (let i = 0; i < enabledBefore.length; i++) {
+          try {
+            if (Boolean(enabledBefore[i][0].enabled()) !== enabledBefore[i][1]) enabledBefore[i][0].enabled = enabledBefore[i][1];
+          } catch (e) {}
+        }
         const settings = {enabled:false, outputFormat:"JPEG", jpegQuality:85,
           colorProfile:"sRGB Color Space Profile", scalingMethod:"Long_Edge", scalingUnit:"pixels",
           primaryScalingValue:args.maxEdge, upscale:false, rootFolderType:"custom location",
@@ -150,11 +201,10 @@ export async function renderPreview(options: PreviewOptions): Promise<PreviewRes
         r.rootFolderLocation = Path(args.folder);
         r.rootFolderType = settings.rootFolderType;
         Object.keys(settings).forEach(function(key) {
-          if (r[key]() !== settings[key]) throw new Error("Preview recipe read-back failed for " + key + "; no processing submitted.");
+          if (r[key]() !== settings[key]) throw new Error("CO_MCP_REFUSED: Preview recipe read-back failed for " + key + "; no processing submitted.");
         });
-        let destination = String(r.rootFolderLocation());
-        if (destination.slice(-1) === "/") destination = destination.slice(0, -1);
-        if (destination !== args.folder) throw new Error("Preview destination read-back mismatch; no processing submitted.");
+        let destination = normDoc(r.rootFolderLocation());
+        if (destination !== normDoc(args.folder)) throw new Error("CO_MCP_REFUSED: Preview destination read-back mismatch; no processing submitted.");
       } catch (e) {
         try { co.delete(r); } catch (e2) {}
         throw e;
@@ -174,7 +224,8 @@ export async function renderPreview(options: PreviewOptions): Promise<PreviewRes
     do {
       const pending = await runJxa<number>(`
         const d = requireDoc();
-        if (String(d.id()) !== args.documentId) throw new Error("CO_MCP_WRONG_DOCUMENT: preview document changed while waiting.");
+        function normDoc(s) { s = String(s).normalize("NFC"); while (s.length > 1 && s.slice(-1) === "/") s = s.slice(0, -1); return s; }
+        if (normDoc(d.id()) !== normDoc(args.documentId)) throw new Error("CO_MCP_WRONG_DOCUMENT: preview document changed while waiting.");
         return d.jobs().length;
       // Floor the Apple Event budget. Deriving it from the REMAINING wait meant
       // the final poll often started with tens of milliseconds left, so osascript
@@ -216,29 +267,62 @@ export async function renderPreview(options: PreviewOptions): Promise<PreviewRes
     const dimensions = jpegDimensions(data);
     if (Math.max(dimensions.width, dimensions.height) > maxEdge) throw new Error("Preview exceeds the requested pixel bound.");
     if (outputReal) {
-      // O_EXCL makes "never replace without overwrite" hold even if a file
-      // appeared during the render; O_NOFOLLOW stops a symlink planted there
-      // redirecting the write.
-      const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW |
-        (overwrite ? constants.O_TRUNC : constants.O_EXCL);
-      const out = await open(outputReal, flags, 0o644)
-        .catch(error => { throw new Error(`Rendered, but could not save to '${outputPath}': ${String(error)}`); });
-      try { await out.writeFile(data); } finally { await out.close(); }
+      if (overwrite) {
+        // Atomic replacement: verify destination is still absent or a regular
+        // file (never a symlink/directory), write a sibling temp file with
+        // O_EXCL | O_NOFOLLOW, then rename so a write failure never corrupts
+        // the existing file.
+        const cur = await lstat(outputReal).catch(() => null);
+        if (cur && !cur.isFile()) {
+          throw new Error(`Rendered, but '${outputPath}' is no longer a regular file; refusing to replace it.`);
+        }
+        const staged = join(dirname(outputReal), `.${basename(outputReal)}.tmp-${randomUUID()}`);
+        try {
+          const out = await open(staged, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644);
+          try { await out.writeFile(data); } finally { await out.close(); }
+          await rename(staged, outputReal);
+        } catch (error) {
+          await unlink(staged).catch(() => {});
+          throw new Error(`Rendered, but could not save to '${outputPath}': ${String(error)}`);
+        }
+      } else {
+        // O_EXCL makes "never replace without overwrite" hold even if a file
+        // appeared during the render; O_NOFOLLOW stops a symlink planted there
+        // redirecting the write.
+        const out = await open(outputReal, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o644)
+          .catch(error => { throw new Error(`Rendered, but could not save to '${outputPath}': ${String(error)}`); });
+        try { await out.writeFile(data); } finally { await out.close(); }
+      }
     }
     result = {documentId, variantId, batchId, ...dimensions, maxEdge, bytes:data.length,
-      mimeType:"image/jpeg", data:data.toString("base64"), colorProfile:"sRGB Color Space Profile",
+      mimeType:"image/jpeg", data: returnImage ? data.toString("base64") : "", colorProfile:"sRGB Color Space Profile",
       ...(outputPath !== undefined ? {savedTo: outputPath} : {})};
-  } catch (error) { failure = error; }
+  } catch (error) {
+    failure = error;
+    const msg = error instanceof Error ? error.message : String(error);
+    if (
+      !batchId &&
+      ((error instanceof CaptureOneError && (error.code === "WRONG_DOCUMENT" || error.code === "NO_DOCUMENT")) ||
+        /CO_MCP_REFUSED|CO_MCP_WRONG_DOCUMENT|no processing submitted|Capture folder|source image's folder/i.test(msg))
+    ) {
+      preSubmitRefusal = true;
+    }
+  }
   // Never delete a recipe/folder after uncertain submission or while jobs may remain.
   let cleanupWarning: string | undefined;
-  if (drained && completed) {
+  if (preSubmitRefusal) {
+    // Nothing was submitted to co.process and any created recipe was already
+    // deleted inside the script; remove the empty temp folder so it does not leak.
+    await rm(folder, {recursive:true, force:true}).catch(() => {});
+  } else if (drained && completed) {
     try {
       await runJxa(`
         const d = requireDoc();
-        if (String(d.id()) !== args.documentId) throw new Error("CO_MCP_WRONG_DOCUMENT: preview document changed before cleanup.");
+        function normDoc(s) { s = String(s).normalize("NFC"); while (s.length > 1 && s.slice(-1) === "/") s = s.slice(0, -1); return s; }
+        if (normDoc(d.id()) !== normDoc(args.documentId)) throw new Error("CO_MCP_WRONG_DOCUMENT: preview document changed before cleanup.");
         if (d.jobs().length) throw new Error("Queue became active; retaining preview recipe.");
         const rs = d.recipes();
-        for (let i=0; i<rs.length; i++) if (String(rs[i].name()) === args.recipeName) co.delete(rs[i]);
+        for (let i=0; i<rs.length; i++) if (String(rs[i].name()).normalize("NFC") === String(args.recipeName).normalize("NFC")) co.delete(rs[i]);
         return true;
       `, {args, mutating:true, timeoutMs:10_000});
       await rm(folder, {recursive:true, force:true});

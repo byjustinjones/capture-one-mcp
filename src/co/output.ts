@@ -24,49 +24,49 @@ export async function getRecipe(name: string): Promise<Record<string, unknown>> 
   return runJxa<Record<string, unknown>>(
     `
     const d = requireDoc();
-    const wanted = String(args.name).toLowerCase();
+    const wanted = String(args.name).normalize("NFC").toLowerCase();
     const rs = d.recipes();
     let r = null;
     for (let i = 0; i < rs.length; i++) {
-      if (String(rs[i].name()).toLowerCase() === wanted) { r = rs[i]; break; }
+      if (String(rs[i].name()).normalize("NFC").toLowerCase() === wanted) { r = rs[i]; break; }
     }
     if (!r) throw new Error("No recipe named '" + args.name + "'");
-    // Normalise undefined to null as well as catching. JSON.stringify DROPS an
-    // undefined-valued key entirely, so a property that returns undefined rather
-    // than throwing would make the field vanish from the result instead of
-    // reading null -- weaker than the null-plus-reason contract elsewhere.
-    function safe(fn) { try { const v = fn(); return v === undefined ? null : v; } catch (e) { return null; } }
+    // Normalise undefined/null to null before stringifying. Wrapping String(...)
+    // inside safe() turned undefined into the literal string "undefined",
+    // defeating the null contract below.
+    function safe(fn) { try { const v = fn(); return v === undefined || v === null ? null : v; } catch (e) { return null; } }
+    function safeStr(fn) { const v = safe(fn); return v === null ? null : String(v); }
 
     return {
       name: String(r.name()),
       enabled: Boolean(r.enabled()),
       format: {
-        outputFormat: safe(function () { return String(r.outputFormat()); }),
+        outputFormat: safeStr(function () { return r.outputFormat(); }),
         bits: safe(function () { return r.bits(); }),
         jpegQuality: safe(function () { return r.jpegQuality(); }),
-        tiffCompression: safe(function () { return String(r.tiffCompression()); }),
-        colorProfile: safe(function () { return String(r.colorProfile()); }),
+        tiffCompression: safeStr(function () { return r.tiffCompression(); }),
+        colorProfile: safeStr(function () { return r.colorProfile(); }),
         pixelsPerInch: safe(function () { return r.pixelsPerInch(); }),
       },
       scaling: {
-        method: safe(function () { return String(r.scalingMethod()); }),
-        unit: safe(function () { return String(r.scalingUnit()); }),
+        method: safeStr(function () { return r.scalingMethod(); }),
+        unit: safeStr(function () { return r.scalingUnit(); }),
         primaryValue: safe(function () { return r.primaryScalingValue(); }),
         secondaryValue: safe(function () { return r.secondaryScalingValue(); }),
         upscale: safe(function () { return r.upscale(); }),
       },
       sharpening: {
-        type: safe(function () { return String(r.sharpening()); }),
+        type: safeStr(function () { return r.sharpening(); }),
         amount: safe(function () { return r.sharpeningAmount(); }),
         radius: safe(function () { return r.sharpeningRadius(); }),
         threshold: safe(function () { return r.sharpeningThreshold(); }),
       },
       destination: {
-        rootFolderType: safe(function () { return String(r.rootFolderType()); }),
-        rootFolderLocation: safe(function () { return String(r.rootFolderLocation()); }),
-        outputSubFolder: safe(function () { return String(r.outputSubFolder()); }),
-        outputNameFormat: safe(function () { return String(r.outputNameFormat()); }),
-        existingFiles: safe(function () { return String(r.existingFiles()); }),
+        rootFolderType: safeStr(function () { return r.rootFolderType(); }),
+        rootFolderLocation: safeStr(function () { return r.rootFolderLocation(); }),
+        outputSubFolder: safeStr(function () { return r.outputSubFolder(); }),
+        outputNameFormat: safeStr(function () { return r.outputNameFormat(); }),
+        existingFiles: safeStr(function () { return r.existingFiles(); }),
       },
       metadata: {
         includeRatings: safe(function () { return r.includeRatings(); }),
@@ -78,7 +78,7 @@ export async function getRecipe(name: string): Promise<Record<string, unknown>> 
       },
       crop: {
         ignoreCrop: safe(function () { return r.ignoreCrop(); }),
-        exportCropMethod: safe(function () { return String(r.exportCropMethod()); }),
+        exportCropMethod: safeStr(function () { return r.exportCropMethod(); }),
       },
       watermark: safe(function () { const w = r.watermark(); return w ? String(w.kind()) : null; }),
     };

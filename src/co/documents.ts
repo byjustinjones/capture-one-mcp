@@ -1,5 +1,5 @@
 import { dirname } from "node:path";
-import { bindOpenedDocument, CaptureOneError, documentLock, runJxa } from "../jxa/bridge.js";
+import { bindOpenedDocument, CaptureOneError, documentLock, runJxa, samePath } from "../jxa/bridge.js";
 
 export interface DocumentSummary {
   name: string;
@@ -44,7 +44,11 @@ export async function getDocument(): Promise<Record<string, unknown>> {
       // NOTE: path reports the folder CONTAINING the document, not the document
       // itself, so expose the real file path alongside it.
       path: safe(function () { return String(d.path()); }),
-      documentPath: safe(function () { return String(d.id()) + "/" + String(d.name()); }),
+      documentPath: safe(function () {
+        var dir = String(d.id());
+        while (dir.length > 1 && dir.slice(-1) === "/") dir = dir.slice(0, -1);
+        return dir + "/" + String(d.name());
+      }),
       folder: safe(function () { return String(d.folder()); }),
       currentCollection: safe(function () { const c = d.currentCollection(); return c ? String(c.name()) : null; }),
       currentRecipe: safe(function () { const r = d.currentRecipe(); return r ? String(r.name()) : null; }),
@@ -84,7 +88,7 @@ export async function openDocument(path: string): Promise<DocumentSummary> {
   // bindOpenedDocument is the authoritative one; this only fails early.
   const lock = documentLock();
   const expectedId = dirname(path);
-  if (lock.documentId && lock.documentId.replace(/\/+$/, "") !== expectedId) {
+  if (lock.documentId && !samePath(lock.documentId, expectedId)) {
     throw new CaptureOneError(
       `Refusing to open '${path}': this server is bound to '${lock.documentId}' ` +
         `(${lock.mode === "fixed" ? "CAPTURE_ONE_MCP_DOCUMENT" : "auto binding"}), and opening another ` +

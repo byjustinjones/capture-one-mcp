@@ -12,7 +12,7 @@ Most of the complexity in this repo exists because of that, not because of MCP.
 
 - Built against **Capture One 16.8.5.30** (`com.captureone.captureone16`).
   The vendored dictionary is `reference/CaptureOne-16.8.5.sdef`.
-- **42 tools**: 16 `read`, 2 `view`, 21 `data`, 3 `destructive`.
+- **43 tools**: 17 `read`, 2 `view`, 21 `data`, 3 `destructive`.
 - TypeScript, ESM, Node 20+, no runtime deps beyond `@modelcontextprotocol/sdk`
   and `zod`.
 
@@ -24,8 +24,8 @@ whoever is *changing* the code.
 ```sh
 npm run build        # tsc -> dist/ (gitignored)
 npm run typecheck    # tsc --noEmit
-npm run verify       # typecheck + parse every embedded JXA block (42 currently)
-npm test             # build + node --test tests/*.test.mjs (190 currently)
+npm run verify       # typecheck + parse every embedded JXA block
+npm test             # build + node --test tests/*.test.mjs
 ```
 
 `npm run verify && npm test` is the gate for any change. Both are hermetic:
@@ -50,7 +50,7 @@ into a silent `null` — that is exactly how `co_get_recipe` shipped reporting
 
 ```
 src/index.ts           stdio entry point
-src/server.ts          all 42 tool registrations + risk gating (the one big file)
+src/server.ts          all 43 tool registrations + risk gating (the one big file)
 src/config.ts          risk tiers and the env-var gate
 src/jxa/bridge.ts      osascript transport, document binding, error translation
 src/jxa/health.ts      liveness probe: "not running" vs "events blocked"
@@ -279,16 +279,16 @@ This server edits a real photo library. The standing rules:
 3. For the candidate/preview/compare workflow, use a **disposable session over
    copied RAWs** — the repeatable procedure is in
    [docs/WORKFLOW-VALIDATION.md](docs/WORKFLOW-VALIDATION.md).
-4. **Recipes that overwrite originals.** `co_configure_recipe` refuses to *set*
+4. **Recipes that overwrite originals.** `co_configure_recipe` evaluates the
+   *resulting* recipe state (patch merged over current values), refuses to leave
    `existing_files: overwrite` at all without `CAPTURE_ONE_MCP_ALLOW_DESTRUCTIVE=1`,
    whatever the recipe is rooted at, and needs `acknowledge_overwrites_originals`
    as a second confirmation when the result would also be rooted at the image
    folder. Gating only the image-folder pairing left a recipe already rooted at a
    custom location — commonly the capture folder — armable with no opt-in, and an
    armed recipe outlives the session: the next Process in the UI uses it.
-   `co_process_variants` evaluates the
-   *resulting* recipe state (patch merged over current values), not the patch
-   alone, and refuses `existing_files: overwrite` without
+   `co_process_variants` checks the resolved recipe's existing-files behavior
+   and refuses `existing_files: overwrite` without
    `CAPTURE_ONE_MCP_ALLOW_DESTRUCTIVE=1` regardless of destination — custom
    paths and folder aliases can also reach originals. Unreadable or unknown
    existing-files behaviour is refused outright. When the recipe is omitted the

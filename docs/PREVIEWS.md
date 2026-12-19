@@ -14,26 +14,29 @@ processing even though it does not change the image adjustments.
   exists. After the JPEG is verified it is also written there, and the result
   gains `savedTo` (the path as given). Refused before anything is created or
   submitted: a relative path, another extension, any path containing `..`, a
-  missing parent folder, or an existing file unless `overwrite: true`. Even with
-  `overwrite`, only a regular file is replaced — never a symlink or folder — and
-  the write uses `O_EXCL`/`O_NOFOLLOW`, so a file or link appearing during the
-  render is not clobbered. A path inside the session's Capture folder (as given,
-  or after resolving symlinks in its folder) is refused inside Capture One before
-  the private recipe is made; a stray JPEG there would be treated as a capture.
-  Catalogs have no Capture folder, so there is nothing to check.
+  missing parent folder, or an existing file unless `overwrite: true`. Without
+  `overwrite`, writes use `O_EXCL | O_NOFOLLOW` so a file or link appearing
+  during the render is not clobbered; with `overwrite: true`, only a regular
+  file is replaced — never a symlink or folder — via a sibling temp file and
+  atomic `rename`. A path inside the session's Capture folder or inside the
+  target variant's own source image folder (protecting originals on catalogs as
+  well as sessions, compared case- and NFC-insensitively) is refused before the
+  private recipe is made.
 - `overwrite` (default `false`) — see above.
 - `return_image` (default `true`) — `false` returns only the text metadata, no
-  image block, so an agent can save many renders to disk without pulling each
-  image into its context.
+  image block (and skips base64 encoding), so an agent can save many renders to
+  disk without pulling each image into its context.
 
 Defaults: 1600 pixels on the long edge; 60 seconds of queue polling. Valid limits:
 64–2560 pixels, 1–120 seconds. Setup has a separate 60-second Apple Event timeout;
 each poll is bounded by the remaining polling budget, with a maximum of 10 seconds.
 The result is limited to 8 MiB and independently checked for JPEG frame dimensions.
-The preview uses sRGB IEC61966-2.1, JPEG quality 85, respects the crop, disables
-upscaling and output sharpening, and uses `skip` for existing files. Recipe settings
-and destination are read back before submission. An existing recipe is never edited;
-if creation changes the selected recipe, it is immediately restored.
+The preview requests Capture One's `sRGB Color Space Profile` (embedding
+`sRGB IEC61966-2.1`), JPEG quality 85, respects the crop, disables upscaling
+and output sharpening, and uses `skip` for existing files. Recipe settings and
+destination are read back before submission. An existing recipe is never edited;
+if creation changes the selected recipe or other recipes' `enabled` flags, both
+are immediately restored.
 
 The private recipe is disabled and explicitly named in the process command. Normal
 enabled recipes and the document output destination are not used. The destination

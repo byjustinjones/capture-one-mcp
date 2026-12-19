@@ -18,6 +18,27 @@ import { execFile } from "node:child_process";
 export const CAPTURE_ONE_APP = "Capture One";
 
 /**
+ * Unicode-aware equality for Capture One names and ids. Capture One/Cocoa
+ * reports paths and names in decomposed form (NFD) while callers typically
+ * pass composed text (NFC), so byte comparison falsely rejects accented names.
+ */
+export function sameText(a: unknown, b: unknown): boolean {
+  return String(a).normalize("NFC") === String(b).normalize("NFC");
+}
+
+/**
+ * Path and document-id equality: NFC-normalised and tolerant of trailing
+ * slashes (while preserving root "/").
+ */
+export function samePath(a: unknown, b: unknown): boolean {
+  const norm = (v: unknown): string => {
+    const s = String(v).normalize("NFC");
+    return s.length > 1 ? s.replace(/\/+$/, "") : s;
+  };
+  return norm(a) === norm(b);
+}
+
+/**
  * Optional guard against writing to the wrong document.
  *
  * Variant ids are small per-document integers ("641", "3480"), so an id read
@@ -96,7 +117,7 @@ export function bindOpenedDocument(id: string): void {
     latchedDocumentId = id;
     return;
   }
-  if (lock.documentId && lock.documentId !== id) {
+  if (lock.documentId && !samePath(lock.documentId, id)) {
     throw new CaptureOneError(
       `Opened '${id}', but this server is bound to '${lock.documentId}', so every call against ` +
         "the newly opened document will be refused. Reconnect the server to work on it.",
@@ -175,6 +196,12 @@ export interface RunOptions {
    * being created.
    */
   observeOnly?: boolean;
+  /**
+   * Internal hook invoked inside the FIFO serialization lock once the script
+   * returns valid JSON `{ ok: true }`, before any queued call begins. Used by
+   * `healthCheck` to clear `busyState` without a microtask race.
+   */
+  onSuccess?: () => void;
 }
 
 /** Retry advice appended to a timeout message. The bridge, not the caller,
@@ -257,9 +284,14 @@ const PARTIAL_IN_FLIGHT =
  *  was previously loaded into config and never read by anything; the bridge is
  *  where it has to apply, so it is read here. */
 function defaultTimeoutMs(): number {
-  const raw = process.env["CAPTURE_ONE_MCP_TIMEOUT_MS"];
-  const n = raw ? Number.parseInt(raw, 10) : NaN;
-  return Number.isFinite(n) && n > 0 ? n : 20_000;
+  const raw = process.env["CAPTURE_ONE_MCP_TIMEOUT_MS"]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return 20_000;
+  const n = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(n) && n > 0 ? Math.min(n, 2_147_483_647) : 20_000;
+}
+
+function formatTimeoutBudget(timeoutMs: number): string {
+  return timeoutMs < 1000 ? `${timeoutMs}ms` : `${Math.round(timeoutMs / 1000)}s`;
 }
 
 /**
@@ -272,7 +304,7 @@ function defaultTimeoutMs(): number {
 export async function runJxa<T>(body: string, options: RunOptions = {}): Promise<T> {
   const {
     timeoutMs = defaultTimeoutMs(), args = null,
-    mutating = false, mutationInFlight = false, observeOnly = false,
+    mutating = false, mutationInFlight = false, observeOnly = false, onSuccess,
   } = options;
   const retryAdvice = mutating ? RETRY_MUTATING : mutationInFlight ? RETRY_IN_FLIGHT : RETRY_SAFE;
   const mutation = mutating || mutationInFlight;
@@ -294,6 +326,12 @@ export async function runJxa<T>(body: string, options: RunOptions = {}): Promise
       const args = ${JSON.stringify(args)};
       const __pinnedDocumentId = ${JSON.stringify(pin)};
 
+      function __normPath(s) {
+        s = String(s).normalize("NFC");
+        while (s.length > 1 && s.slice(-1) === "/") s = s.slice(0, -1);
+        return s;
+      }
+
       // Capture One returns *null* from \`current document\` when nothing is
       // open -- it does not raise. Without this guard the failure surfaces as a
       // JXA "null is not an object" TypeError, which is opaque to callers.
@@ -305,7 +343,7 @@ export async function runJxa<T>(body: string, options: RunOptions = {}): Promise
         const d = co.currentDocument();
         if (!d) throw new Error("CO_MCP_NO_DOCUMENT");
         __documentIdSeen = String(d.id());
-        if (__pinnedDocumentId && __documentIdSeen !== __pinnedDocumentId) {
+        if (__pinnedDocumentId && __normPath(__documentIdSeen) !== __normPath(__pinnedDocumentId)) {
           throw new Error(
             "CO_MCP_WRONG_DOCUMENT: front document is '" + String(d.id()) +
             "' but this server is pinned to '" + __pinnedDocumentId + "'."
@@ -345,10 +383,10 @@ export async function runJxa<T>(body: string, options: RunOptions = {}): Promise
           var sel = co.selectedVariants();
           if (cap && sel.length > cap) refuseOverCap(sel.length, "The current selection");
           for (var s = 0; s < sel.length; s++) targets.push(sel[s]);
-          if (!targets.length) throw new Error("Nothing is selected in Capture One.");
+          if (!targets.length) throw new Error("CO_MCP_REFUSED: Nothing is selected in Capture One.");
         } else {
           var wanted = (target && target.variantIds) || [];
-          if (!wanted.length) throw new Error("Provide variant_ids, or set use_current_selection.");
+          if (!wanted.length) throw new Error("CO_MCP_REFUSED: Provide variant_ids, or set use_current_selection.");
           if (cap && wanted.length > cap) refuseOverCap(wanted.length, "variant_ids");
           var ids = spec.id();
           // A bare object would resolve "__proto__"/"constructor"/"toString" to
@@ -423,7 +461,26 @@ export async function runJxa<T>(body: string, options: RunOptions = {}): Promise
     }
   `;
 
-  const stdout = await execOsascript(source, timeoutMs, "JavaScript", retryAdvice, mutation);
+  const onStdoutSuccess = onSuccess
+    ? (stdout: string) => {
+        try {
+          const p = JSON.parse(stdout.trim()) as { ok?: unknown };
+          if (p && p.ok === true) onSuccess();
+        } catch {
+          // Leave busy state intact if stdout cannot be decoded.
+        }
+      }
+    : undefined;
+
+  const stdout = await execOsascript(
+    source,
+    timeoutMs,
+    "JavaScript",
+    retryAdvice,
+    mutation,
+    mutationInFlight,
+    onStdoutSuccess,
+  );
 
   let parsed: { ok: true; value: T; documentId?: string | null };
   try {
@@ -440,12 +497,16 @@ export async function runJxa<T>(body: string, options: RunOptions = {}): Promise
   return parsed.value;
 }
 
+type ExecFileError = NodeJS.ErrnoException & { killed?: boolean; signal?: NodeJS.Signals | null };
+
 function execOsascript(
   source: string,
   timeoutMs: number,
   language: "JavaScript" | "AppleScript" = "JavaScript",
   retryAdvice: string = RETRY_SAFE,
   mutation = false,
+  mutationInFlight = false,
+  onSuccess?: (stdout: string) => void,
 ): Promise<string> {
   return serialized(() => new Promise<string>((resolve, reject) => {
     // Re-checked here, holding the lock: a write queued behind the one that
@@ -469,18 +530,28 @@ function execOsascript(
       language === "AppleScript" ? ["-"] : ["-l", "JavaScript", "-"],
       { timeout: timeoutMs, killSignal: "SIGKILL", maxBuffer: 32 * 1024 * 1024 },
       (error, stdout, stderr) => {
-        if (!error) return resolve(stdout);
+        if (!error) {
+          onSuccess?.(stdout);
+          return resolve(stdout);
+        }
         const text = `${stderr}`.trim();
-        const killed = Boolean((error as NodeJS.ErrnoException & { killed?: boolean }).killed);
-        const e = classifyFailure(text, killed, timeoutMs, retryAdvice);
+        const errInfo = error as ExecFileError;
+        const e = classifyFailure(text, errInfo, timeoutMs, retryAdvice);
         if (e.code === "TIMEOUT" && mutation) {
           busyState = {
-            reason: `a state-changing call did not respond within ${Math.round(timeoutMs / 1000)}s`,
+            reason: `a state-changing call did not respond within ${formatTimeoutBudget(timeoutMs)}`,
             since: new Date().toISOString(),
           };
         }
         // CO_MCP_REFUSED is thrown only by checks that run before any write.
-        return fail(e, text.includes("CO_MCP_REFUSED"));
+        // Pre-write NO_DOCUMENT / WRONG_DOCUMENT (when no prior mutation is
+        // already in flight) also precede every write.
+        const nothingWritten =
+          findMarkerLine(text, "CO_MCP_REFUSED") !== undefined ||
+          (!mutationInFlight &&
+            (findMarkerLine(text, "CO_MCP_NO_DOCUMENT") !== undefined ||
+              findMarkerLine(text, "CO_MCP_WRONG_DOCUMENT") !== undefined));
+        return fail(e, nothingWritten);
       },
     );
 
@@ -495,6 +566,23 @@ function execOsascript(
   }));
 }
 
+/** Splits osascript stderr on LF, CRLF, or classic AppleScript CR line breaks. */
+function splitLines(text: string): string[] {
+  return text.split(/\r?\n|\r/);
+}
+
+/**
+ * Matches one of our CO_MCP_* markers only at the start of osascript's error
+ * message payload, never inside arbitrary quoted user data (e.g. a collection
+ * or filename literally containing "CO_MCP_REFUSED").
+ */
+function findMarkerLine(text: string, marker: string): string | undefined {
+  const re = new RegExp(
+    `^(?:\\d+:\\d+:\\s*)?(?:execution error:\\s*)?(?:Capture One got an error:\\s*)?(?:Error:\\s*)?${marker}(?::|\\b)`,
+  );
+  return splitLines(text).find((l) => re.test(l.trim()));
+}
+
 /**
  * Translates a failed osascript run into a CaptureOneError.
  *
@@ -506,11 +594,23 @@ function execOsascript(
  * running", a pin path containing "-1712" as a timeout, and Capture One's own
  * "operation not allowed" as a missing automation grant.
  */
-function classifyFailure(text: string, killed: boolean, timeoutMs: number, retryAdvice: string): CaptureOneError {
+function classifyFailure(
+  text: string,
+  error: ExecFileError,
+  timeoutMs: number,
+  retryAdvice: string,
+): CaptureOneError {
+  if (error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+    return new CaptureOneError(
+      "Capture One response exceeded the 32 MiB stdout buffer limit. Reduce the batch size, limit, or requested fields.",
+      "SCRIPT_ERROR",
+      error.message,
+    );
+  }
   // execFile reports its own timeout via `killed`; nothing came back at all.
-  if (killed) return timeoutError(text, timeoutMs, retryAdvice);
+  if (error.killed) return timeoutError(text, timeoutMs, retryAdvice);
 
-  const wrong = text.split("\n").find((l) => l.includes("CO_MCP_WRONG_DOCUMENT"));
+  const wrong = findMarkerLine(text, "CO_MCP_WRONG_DOCUMENT");
   if (wrong !== undefined) {
     return new CaptureOneError(
       stripErrorNumber(wrong.replace(/^.*CO_MCP_WRONG_DOCUMENT:?\s*/, "")) +
@@ -519,7 +619,7 @@ function classifyFailure(text: string, killed: boolean, timeoutMs: number, retry
       "WRONG_DOCUMENT",
     );
   }
-  const refused = text.split("\n").find((l) => l.includes("CO_MCP_REFUSED"));
+  const refused = findMarkerLine(text, "CO_MCP_REFUSED");
   if (refused !== undefined) {
     return new CaptureOneError(
       stripErrorNumber(refused.replace(/^.*CO_MCP_REFUSED:?\s*/, "")),
@@ -528,7 +628,7 @@ function classifyFailure(text: string, killed: boolean, timeoutMs: number, retry
       "UNEXPECTED",
     );
   }
-  if (text.includes("CO_MCP_NO_DOCUMENT")) {
+  if (findMarkerLine(text, "CO_MCP_NO_DOCUMENT") !== undefined) {
     return new CaptureOneError(
       "No Capture One document is open. Open a session or catalog first.",
       "NO_DOCUMENT",
@@ -560,6 +660,14 @@ function classifyFailure(text: string, killed: boolean, timeoutMs: number, retry
     );
   }
 
+  if (!text && error.signal) {
+    return new CaptureOneError(
+      `osascript was terminated by signal ${error.signal}.`,
+      "SCRIPT_ERROR",
+      error.message,
+    );
+  }
+
   return new CaptureOneError(
     firstLine(text) || "Capture One rejected the script.",
     "SCRIPT_ERROR",
@@ -569,7 +677,7 @@ function classifyFailure(text: string, killed: boolean, timeoutMs: number, retry
 
 function timeoutError(text: string, timeoutMs: number, retryAdvice: string): CaptureOneError {
   return new CaptureOneError(
-    `Capture One did not respond within ${Math.round(timeoutMs / 1000)}s. ` +
+    `Capture One did not respond within ${formatTimeoutBudget(timeoutMs)}. ` +
       "This usually means one of: (a) a macOS automation-permission dialog is " +
       "waiting for a click, which blocks every Apple Event until dismissed; " +
       "(b) Capture One is showing a modal dialog; or (c) it is busy with a long " +
@@ -582,7 +690,7 @@ function timeoutError(text: string, timeoutMs: number, retryAdvice: string): Cap
 
 /** The osascript error number, read only from the END of the error line. */
 function errorNumber(text: string): number | null {
-  const lines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  const lines = splitLines(text).map((l) => l.trim()).filter(Boolean);
   const line = [...lines].reverse().find((l) => /execution error/i.test(l)) ?? lines[lines.length - 1] ?? "";
   const m = /\((-?\d+)\)\s*$/.exec(line);
   return m ? Number(m[1]) : null;
@@ -599,7 +707,7 @@ function withPartialAdvice(e: CaptureOneError, retryAdvice: string): CaptureOneE
 }
 
 function firstLine(text: string): string {
-  const line = text.split("\n").find((l) => l.trim().length > 0) ?? "";
+  const line = splitLines(text).find((l) => l.trim().length > 0) ?? "";
   // Strip the "12:34: execution error: " prefix osascript prepends.
   return line.replace(/^\d+:\d+:\s*(execution error:\s*)?/, "").trim();
 }
@@ -614,29 +722,52 @@ function firstLine(text: string): string {
  * dictionary are only reachable this way.
  */
 export async function runAppleScript(source: string, timeoutMs = 30_000): Promise<string> {
-  return (await execOsascript(source, timeoutMs, "AppleScript")).trimEnd();
+  // Strip only the single trailing newline osascript appends, preserving any
+  // trailing empty field delimiters or trailing spaces inside values.
+  return (await execOsascript(source, timeoutMs, "AppleScript")).replace(/\r?\n$/, "");
 }
 
 const AS_ERROR = "\u00abERR\u00bb";
+const AS_DELIMITER = "\x1e"; // ASCII Record Separator (character id 30)
+const AS_IDENT_RE = /^[a-zA-Z][a-zA-Z0-9 ]*$/;
 
 /**
  * Reads properties of one of the document's settings objects.
  *
- * Values come back tab-delimited because AppleScript has no JSON; a property
- * that cannot be read yields a null rather than failing the whole read, since
- * some are simply unset (an export destination that has never been chosen).
+ * Values come back separated by ASCII Record Separator (character id 30) so a
+ * tab or space inside a folder/token value cannot shift subsequent keys, and
+ * trailing empty values are preserved. A property that cannot be read yields a
+ * null rather than failing the whole read, since some are simply unset.
  */
 export async function readDocumentSettings(
   settingsObject: string,
   properties: string[],
 ): Promise<Record<string, string | null>> {
+  if (!AS_IDENT_RE.test(settingsObject)) {
+    throw new CaptureOneError(`Invalid AppleScript settings object '${settingsObject}'.`, "UNEXPECTED");
+  }
+  for (const p of properties) {
+    if (!AS_IDENT_RE.test(p)) {
+      throw new CaptureOneError(`Invalid AppleScript property name '${p}'.`, "UNEXPECTED");
+    }
+  }
   const pin = await ensureDocumentBinding();
   if (isAutoPin() && !pin) {
     throw new CaptureOneError("No Capture One document is open. Open a session or catalog first.", "NO_DOCUMENT");
   }
-  // AppleScript string literals escape quotes and backslashes, not JSON's
-  // control-character escapes (a document path can contain a newline).
-  const asString = (value: string) => '"' + value.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+  const normalizedPin = pin ? (pin.length > 1 ? pin.replace(/\/+$/, "") : pin) : null;
+  // AppleScript string literals escape quotes and backslashes; control
+  // characters (\r, \n) are emitted via concatenation and NUL is refused.
+  const asString = (value: string): string => {
+    if (value.includes("\0")) {
+      throw new CaptureOneError("Document pin contains a NUL byte.", "UNEXPECTED");
+    }
+    const quote = (s: string) => '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+    return value
+      .split("\r")
+      .map((r) => r.split("\n").map(quote).join(" & linefeed & "))
+      .join(" & return & ");
+  };
   const lines = properties
     .map(
       (p) =>
@@ -649,17 +780,17 @@ export async function readDocumentSettings(
     `tell application "Capture One"\n` +
     `set targetDocument to current document\n` +
     `if targetDocument is missing value then error "CO_MCP_NO_DOCUMENT"\n` +
-    (pin ? `if (id of targetDocument as text) is not ${asString(pin)} then error "CO_MCP_WRONG_DOCUMENT: document changed before reading settings."\n` : "") +
+    (normalizedPin ? `if (id of targetDocument as text) is not ${asString(normalizedPin)} then error "CO_MCP_WRONG_DOCUMENT: document changed before reading settings."\n` : "") +
     `tell targetDocument\n` +
     `set out to {}\n${lines}\n` +
-    `set AppleScript's text item delimiters to tab\n` +
+    `set AppleScript's text item delimiters to (character id 30)\n` +
     `set res to out as text\n` +
     `set AppleScript's text item delimiters to ""\n` +
     `return res\n` +
     `end tell\nend tell`;
 
   const raw = await runAppleScript(source);
-  const parts = raw.split("\t");
+  const parts = raw.split(AS_DELIMITER);
   const out: Record<string, string | null> = {};
   properties.forEach((p, i) => {
     const v = parts[i];
@@ -669,16 +800,28 @@ export async function readDocumentSettings(
 }
 
 /**
- * True if the Capture One process exists. Resolved locally by JXA -- it does
- * NOT prove Apple Events are getting through. Use `healthCheck` for that.
+ * True if the Capture One process exists. Resolved locally by JXA without
+ * sending an Apple Event -- it does NOT prove Apple Events are getting through
+ * (use `healthCheck` for that), and deliberately bypasses `serialized()` so
+ * `co_status` does not stall behind a long-running operation just to check
+ * whether the process is alive.
  */
 export async function isRunning(): Promise<boolean> {
-  try {
-    const source = `function run() { return JSON.stringify(Application(${JSON.stringify(
-      CAPTURE_ONE_APP,
-    )}).running()); }`;
-    return JSON.parse((await execOsascript(source, 5_000)).trim()) === true;
-  } catch {
-    return false;
-  }
+  const source = `function run() { return JSON.stringify(Application(${JSON.stringify(
+    CAPTURE_ONE_APP,
+  )}).running()); }`;
+  return new Promise<boolean>((resolve) => {
+    const child = execFile(
+      "/usr/bin/osascript",
+      ["-l", "JavaScript", "-"],
+      { timeout: 5_000, killSignal: "SIGKILL", maxBuffer: 64 * 1024 },
+      (error, stdout) => {
+        if (error) return resolve(false);
+        try { resolve(JSON.parse(stdout.trim()) === true); } catch { resolve(false); }
+      },
+    );
+    child.on("error", () => resolve(false));
+    child.stdin?.on("error", () => {});
+    child.stdin?.end(source);
+  });
 }

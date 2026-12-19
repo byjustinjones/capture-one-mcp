@@ -98,10 +98,11 @@ export async function listVariants(input: ListVariantsInput): Promise<ListVarian
     } else {
       let col = null;
       if (args.collection) {
-        const wanted = String(args.collection).toLowerCase();
+        const wantedRaw = String(args.collection).normalize("NFC");
+        const wanted = wantedRaw.toLowerCase();
         const all = doc.collections();
         for (let i = 0; i < all.length; i++) {
-          if (String(all[i].name()).toLowerCase() === wanted || String(all[i].id()) === args.collection) {
+          if (String(all[i].name()).normalize("NFC").toLowerCase() === wanted || String(all[i].id()).normalize("NFC") === wantedRaw) {
             col = all[i];
             break;
           }
@@ -158,6 +159,7 @@ export async function listVariants(input: ListVariantsInput): Promise<ListVarian
 
     const totalInScope = ids.length;
     const f = args.filter || {};
+    const nameNeedle = f.nameContains ? String(f.nameContains).normalize("NFC").toLowerCase() : null;
     const rows = [];
 
     for (let i = 0; i < totalInScope; i++) {
@@ -170,7 +172,7 @@ export async function listVariants(input: ListVariantsInput): Promise<ListVarian
       if (f.maxRating != null && rating > f.maxRating) continue;
       if (f.colorTags != null && f.colorTags.indexOf(colorTag) === -1) continue;
       if (f.pick != null && Boolean(picks[i]) !== f.pick) continue;
-      if (f.nameContains && name.toLowerCase().indexOf(String(f.nameContains).toLowerCase()) === -1) continue;
+      if (nameNeedle && name.normalize("NFC").toLowerCase().indexOf(nameNeedle) === -1) continue;
       if (f.extensions != null && f.extensions.indexOf(ext) === -1) continue;
 
       rows.push({
@@ -194,6 +196,14 @@ export async function listVariants(input: ListVariantsInput): Promise<ListVarian
       return null;
     }
 
+    function isoDate(t) {
+      if (t == null) return null;
+      if (typeof t === "object" && typeof t.getTime === "function" && typeof t.toISOString === "function") {
+        return isNaN(t.getTime()) ? null : t.toISOString();
+      }
+      return String(t);
+    }
+
     if (fields.length && page.length) {
       // Bulk reads cover the whole scope, so they only pay off while the scope
       // is modest. Past that, read the (capped) page per-variant instead.
@@ -215,7 +225,7 @@ export async function listVariants(input: ListVariantsInput): Promise<ListVarian
             const i = page[p].index;
             page[p].image = {
               path: paths[i] == null ? null : String(paths[i]),
-              fileSize: sizes[i], dimensions: dim(dims[i]), captureDate: dates[i],
+              fileSize: sizes[i], dimensions: dim(dims[i]), captureDate: isoDate(dates[i]),
               cameraMake: makes[i] == null ? null : String(makes[i]),
               cameraModel: models[i] == null ? null : String(models[i]),
               iso: isos[i] == null ? null : String(isos[i]),
@@ -231,7 +241,7 @@ export async function listVariants(input: ListVariantsInput): Promise<ListVarian
               const img = list[page[p].index].parentImage();
               page[p].image = {
                 path: String(img.path()), fileSize: img.fileSize(),
-                dimensions: dim(img.dimensions()), captureDate: img.exifCaptureDate(),
+                dimensions: dim(img.dimensions()), captureDate: isoDate(img.exifCaptureDate()),
                 cameraMake: String(img.exifCameraMake()), cameraModel: String(img.exifCameraModel()),
                 iso: String(img.exifISO()), shutterSpeed: String(img.exifShutterSpeed()),
                 aperture: String(img.exifAperture()), focalLength: String(img.exifFocalLength()),
@@ -405,7 +415,10 @@ export async function getVariant(id: string): Promise<Record<string, unknown>> {
         captureDate: safe(function () {
           const t = img.exifCaptureDate();
           if (t === null || t === undefined) return null;
-          return t instanceof Date ? t.toISOString() : String(t);
+          if (typeof t === "object" && typeof t.getTime === "function" && typeof t.toISOString === "function") {
+            return isNaN(t.getTime()) ? null : t.toISOString();
+          }
+          return String(t);
         }),
         cameraMake: str(function () { return img.exifCameraMake(); }),
         cameraModel: str(function () { return img.exifCameraModel(); }),

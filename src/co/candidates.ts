@@ -40,8 +40,14 @@ export async function createCandidates(input: CreateCandidatesInput): Promise<Cr
     `
     const doc = requireDoc();
     const document = { id: String(doc.id()), name: String(doc.name()) };
+    function normDocId(s) {
+      s = String(s).normalize("NFC");
+      while (s.length > 1 && s.slice(-1) === "/") s = s.slice(0, -1);
+      return s;
+    }
+    const expectedDocId = normDocId(args.documentId);
     function assertDocument() {
-      if (String(requireDoc().id()) !== args.documentId) {
+      if (normDocId(requireDoc().id()) !== expectedDocId) {
         throw new Error("CO_MCP_WRONG_DOCUMENT: candidate document does not match requested document.");
       }
     }
@@ -50,16 +56,16 @@ export async function createCandidates(input: CreateCandidatesInput): Promise<Cr
       ? co.selectedVariants().map(function (v) { return String(v.id()); })
       : args.variantIds.slice();
     if (!wanted.length || wanted.length > args.maxVariants) {
-      throw new Error("Candidate source count must be between 1 and " + args.maxVariants + "; nothing was cloned.");
+      throw new Error("CO_MCP_REFUSED: Candidate source count must be between 1 and " + args.maxVariants + "; nothing was cloned.");
     }
     const unique = Object.create(null);
     for (let i = 0; i < wanted.length; i++) {
-      if (unique[wanted[i]]) throw new Error("Duplicate source variant id; nothing was cloned.");
+      if (unique[wanted[i]]) throw new Error("CO_MCP_REFUSED: Duplicate source variant id; nothing was cloned.");
       unique[wanted[i]] = true;
     }
     const initialIds = doc.variants.id().map(String);
     for (let i = 0; i < wanted.length; i++) {
-      if (initialIds.indexOf(wanted[i]) < 0) throw new Error("No variant with id '" + wanted[i] + "'; nothing was cloned.");
+      if (initialIds.indexOf(wanted[i]) < 0) throw new Error("CO_MCP_REFUSED: No variant with id '" + wanted[i] + "'; nothing was cloned.");
     }
     const result = { document: document, status: "complete", requested: wanted.length,
       copies: [], unattemptedOriginalIds: [], failure: null,

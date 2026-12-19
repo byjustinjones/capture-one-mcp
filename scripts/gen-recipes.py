@@ -3,6 +3,7 @@
 
     python3 scripts/gen-recipes.py > src/co/recipe-properties.ts
 """
+import json
 import os
 import re
 import xml.etree.ElementTree as ET
@@ -12,6 +13,12 @@ SDEF = os.environ.get("CO_SDEF", "reference/CaptureOne-16.8.5.sdef")
 # scaling values); dropping it silently lost three writable properties.
 NUMERIC = {"real", "number"}
 SIMPLE = NUMERIC | {"integer", "boolean", "text"}
+# Properties intentionally excluded from co_configure_recipe for safety:
+# setting `app` ("Open With") causes Capture One to launch an arbitrary macOS
+# application/executable whenever the recipe runs.
+EXCLUDED = {
+    "app": "excluded (launches an external macOS application on export)",
+}
 
 
 def jxa_name(name):
@@ -29,8 +36,7 @@ def jxa_name(name):
 def main():
     root = ET.parse(SDEF).getroot()
     enums = {
-        e.get("name"): [x.get("name") for x in e.findall("enumeration/enumerator")] or
-                       [x.get("name") for x in e.findall("enumerator")]
+        e.get("name"): [x.get("name") for x in e.findall("enumerator")]
         for s in root.findall("suite") for e in s.findall("enumeration")
     }
 
@@ -46,6 +52,9 @@ def main():
                 t = types[0].get("type") if types else p.get("type")
                 is_list = (types[0].get("list") == "yes") if types else (p.get("list") == "yes")
                 name = p.get("name")
+                if name in EXCLUDED:
+                    skipped.append((name, EXCLUDED[name]))
+                    continue
                 if is_list:
                     skipped.append((name, t + "[]"))      # lists need their own shape
                     continue
@@ -71,16 +80,19 @@ def main():
     print("export const RECIPE_PROPERTIES: readonly RecipeProperty[] = [")
     for name, j, kind, vals in rows:
         param = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
-        entry = f'  {{ param: "{param}", jxa: "{j}", dictionary: "{name}", kind: "{kind}"'
+        entry = (
+            f"  {{ param: {json.dumps(param)}, jxa: {json.dumps(j)}, "
+            f"dictionary: {json.dumps(name)}, kind: {json.dumps(kind)}"
+        )
         if vals:
-            entry += ", values: [" + ", ".join(f'"{v}"' for v in vals) + "] as const"
+            entry += ", values: [" + ", ".join(json.dumps(v) for v in vals) + "] as const"
         print(entry + " },")
     print("] as const;\n")
-    print("/** Writable recipe properties this registry excludes: lists and object")
-    print(" *  references, which need a shape of their own rather than a scalar. */")
+    print("/** Writable recipe properties this registry excludes: lists, object")
+    print(" *  references, and safety-excluded execution hooks. */")
     print("export const RECIPE_UNSUPPORTED = [")
     for name, t in skipped:
-        print(f'  {{ dictionary: "{name}", type: "{t}" }},')
+        print(f"  {{ dictionary: {json.dumps(name)}, type: {json.dumps(t)} }},")
     print("] as const;")
 
 

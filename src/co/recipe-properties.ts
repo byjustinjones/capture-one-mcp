@@ -29,7 +29,6 @@ export const RECIPE_PROPERTIES: readonly RecipeProperty[] = [
   { param: "upscale", jxa: "upscale", dictionary: "upscale", kind: "boolean" },
   { param: "packed", jxa: "packed", dictionary: "packed", kind: "boolean" },
   { param: "include_adjustments", jxa: "includeAdjustments", dictionary: "include adjustments", kind: "boolean" },
-  { param: "app", jxa: "app", dictionary: "app", kind: "text" },
   { param: "root_folder_type", jxa: "rootFolderType", dictionary: "root folder type", kind: "enum", values: ["output location", "image folder", "custom location"] as const },
   { param: "output_name_format", jxa: "outputNameFormat", dictionary: "output name format", kind: "text" },
   { param: "output_sub_name", jxa: "outputSubName", dictionary: "output sub name", kind: "text" },
@@ -54,9 +53,10 @@ export const RECIPE_PROPERTIES: readonly RecipeProperty[] = [
   { param: "include_guides", jxa: "includeGuides", dictionary: "include guides", kind: "boolean" },
 ] as const;
 
-/** Writable recipe properties this registry excludes: lists and object
- *  references, which need a shape of their own rather than a scalar. */
+/** Writable recipe properties this registry excludes: lists, object
+ *  references, and safety-excluded execution hooks. */
 export const RECIPE_UNSUPPORTED = [
+  { dictionary: "app", type: "excluded (launches an external macOS application on export)" },
   { dictionary: "root folder location", type: "file" },
   { dictionary: "include keywords", type: "text[]" },
   { dictionary: "watermark", type: "watermark" },
